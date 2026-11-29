@@ -856,7 +856,6 @@ def generate_markdown_report(
     n_total_models = len(evaluation_summary)
     sig_models = [f"{r['horizon']}m {r['model_name']}" for r in evaluation_summary if r["auc_excludes_0_5"]]
     insig_models = [f"{r['horizon']}m {r['model_name']}" for r in evaluation_summary if not r["auc_excludes_0_5"]]
-    net_positive_strategies = [bt for bt in backtest_results if bt["net_total_return"] > 0]
 
     # --- Statistical significance paragraph ----------------------------------
     if sig_models:
@@ -885,9 +884,51 @@ def generate_markdown_report(
         )
 
     # --- Cost survival paragraph ---------------------------------------------
+    traded_results = [bt for bt in backtest_results if bt.get("n_trades", 0) > 0]
+    net_positive_strategies = [bt for bt in traded_results if bt["net_total_return"] > 0]
+
+    # Compare best model net return vs random baseline at margin=0.00 per horizon
+    m0_by_horizon: Dict[int, List[Dict[str, Any]]] = {}
+    for bt in traded_results:
+        if abs(float(bt["margin"])) < 1e-9:
+            m0_by_horizon.setdefault(int(bt["horizon_min"]), []).append(bt)
+
+    close_to_random_horizons: List[str] = []
+    differs_from_random_horizons: List[str] = []
+    for h_key in sorted(m0_by_horizon.keys()):
+        best_m0 = max(m0_by_horizon[h_key], key=lambda bt: bt["net_total_return"])
+        diff_from_random = abs(
+            float(best_m0["net_total_return"]) - float(best_m0["random_baseline_mean_net"])
+        )
+        if diff_from_random <= 0.01:
+            close_to_random_horizons.append(f"{h_key}m")
+        else:
+            differs_from_random_horizons.append(f"{h_key}m")
+
+    if close_to_random_horizons and differs_from_random_horizons:
+        random_cmp_clause = (
+            "At margin=0.00, the best model's net return is within 1 percentage point of the "
+            f"random-signal baseline at {', '.join(close_to_random_horizons)}, and differs by more "
+            f"than 1 percentage point at {', '.join(differs_from_random_horizons)}."
+        )
+    elif close_to_random_horizons:
+        random_cmp_clause = (
+            "At margin=0.00, the best model's net return is within 1 percentage point of the "
+            f"random-signal baseline at {', '.join(close_to_random_horizons)}."
+        )
+    elif differs_from_random_horizons:
+        random_cmp_clause = (
+            "At margin=0.00, the best model's net return differs from the random-signal baseline "
+            f"by more than 1 percentage point at {', '.join(differs_from_random_horizons)}."
+        )
+    else:
+        random_cmp_clause = (
+            "No strategies executed trades at margin=0.00 to compare against the random-signal baseline."
+        )
+
     if net_positive_strategies:
         _best = max(net_positive_strategies, key=lambda bt: bt["net_total_return"])
-        _worst_net = min(backtest_results, key=lambda bt: bt["net_total_return"])
+        _worst_net = min(traded_results, key=lambda bt: bt["net_total_return"])
         _best_label = (
             f"{_best['horizon_min']}m {_best['model_name']} margin={_best['margin']:.2f}"
         )
@@ -899,21 +940,10 @@ def generate_markdown_report(
             f"achieved a positive net return after fees ({fee_bps:.1f} bps per side / {fee_bps*2:.0f} bps round trip). "
             f"Best net return: {_best['net_total_return']*100:.2f}% "
             f"({_best_label}). "
-            f"Worst net return: {_worst_net['net_total_return']*100:.2f}% ({_worst_label})."
+            f"Worst net return: {_worst_net['net_total_return']*100:.2f}% ({_worst_label}). "
+            f"{random_cmp_clause}"
         )
     else:
-        _worst_net = min(backtest_results, key=lambda bt: bt["net_total_return"])
-        _best_net = max(backtest_results, key=lambda bt: bt["net_total_return"])
-        _best_gross = max(backtest_results, key=lambda bt: bt["gross_total_return"])
-        _worst_label = (
-            f"{_worst_net['horizon_min']}m {_worst_net['model_name']} margin={_worst_net['margin']:.2f}"
-        )
-        _best_net_label = (
-            f"{_best_net['horizon_min']}m {_best_net['model_name']} margin={_best_net['margin']:.2f}"
-        )
-        _best_gross_label = (
-            f"{_best_gross['horizon_min']}m {_best_gross['model_name']} margin={_best_gross['margin']:.2f}"
-        )
         # Per-horizon B&H summary (deduplicate by horizon)
         seen_horizons: set = set()
         bnh_parts = []
@@ -923,16 +953,37 @@ def generate_markdown_report(
                 bnh_parts.append(f"{h_key}m: {bt['buy_and_hold_net']*100:.2f}%")
                 seen_horizons.add(h_key)
         bnh_summary = ", ".join(bnh_parts)
-        cost_desc = (
-            f"NO strategy survives exchange fees ({fee_bps:.1f} bps per side / {fee_bps*2:.0f} bps round trip) "
-            f"across all {len(backtest_results)} tested strategy/margin combinations. "
-            f"Best gross return: {_best_gross['gross_total_return']*100:.2f}% ({_best_gross_label}); "
-            f"best net return: {_best_net['net_total_return']*100:.2f}% ({_best_net_label}); "
-            f"worst net return: {_worst_net['net_total_return']*100:.2f}% ({_worst_label}). "
-            f"Buy-and-hold net returns over the same test window — {bnh_summary} — "
-            "are less negative than most model strategies at the zero-margin threshold, "
-            "where model net returns and the random-signal baseline are indistinguishable."
-        )
+
+        if not traded_results:
+            cost_desc = (
+                f"NO strategy survives exchange fees ({fee_bps:.1f} bps per side / {fee_bps*2:.0f} bps round trip) "
+                f"across all {len(backtest_results)} tested strategy/margin combinations; "
+                "no strategies executed any trades. "
+                f"Buy-and-hold net returns over the same test window — {bnh_summary}."
+            )
+        else:
+            _worst_net = min(traded_results, key=lambda bt: bt["net_total_return"])
+            _best_net = max(traded_results, key=lambda bt: bt["net_total_return"])
+            _best_gross = max(traded_results, key=lambda bt: bt["gross_total_return"])
+            _worst_label = (
+                f"{_worst_net['horizon_min']}m {_worst_net['model_name']} margin={_worst_net['margin']:.2f}"
+            )
+            _best_net_label = (
+                f"{_best_net['horizon_min']}m {_best_net['model_name']} margin={_best_net['margin']:.2f}"
+            )
+            _best_gross_label = (
+                f"{_best_gross['horizon_min']}m {_best_gross['model_name']} margin={_best_gross['margin']:.2f}"
+            )
+            cost_desc = (
+                f"NO strategy survives exchange fees ({fee_bps:.1f} bps per side / {fee_bps*2:.0f} bps round trip) "
+                f"across all {len(backtest_results)} tested strategy/margin combinations. "
+                f"Best gross return: {_best_gross['gross_total_return']*100:.2f}% ({_best_gross_label}); "
+                f"best net return (among trading strategies): {_best_net['net_total_return']*100:.2f}% ({_best_net_label}); "
+                f"worst net return: {_worst_net['net_total_return']*100:.2f}% ({_worst_label}). "
+                f"Buy-and-hold net returns over the same test window — {bnh_summary} — "
+                "are less negative than most model strategies at the zero-margin threshold. "
+                f"{random_cmp_clause}"
+            )
 
     # --- Train-majority vs oracle paragraph ----------------------------------
     # Summarise the most extreme train-vs-oracle shift observed in the data

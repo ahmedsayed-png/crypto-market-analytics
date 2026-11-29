@@ -316,6 +316,8 @@ class TestConclusionsGeneration:
         net_total_return: float,
         gross_total_return: float = 0.02,
         bnh_net: float = -0.03,
+        n_trades: int = 50,
+        random_net: float = -0.005,
     ) -> dict:
         """Build a minimal backtest result row."""
         return {
@@ -325,17 +327,17 @@ class TestConclusionsGeneration:
             "fee_bps_per_side": 5.0,
             "round_trip_fee": 0.0010,
             "total_evaluated_bars": 100,
-            "n_trades": 50,
-            "hit_rate_gross": 0.52,
-            "hit_rate_net": 0.14,
-            "mean_gross_return": 0.0002,
-            "mean_net_return": net_total_return / 50,
+            "n_trades": n_trades,
+            "hit_rate_gross": 0.52 if n_trades > 0 else 0.0,
+            "hit_rate_net": 0.14 if n_trades > 0 else 0.0,
+            "mean_gross_return": 0.0002 if n_trades > 0 else 0.0,
+            "mean_net_return": (net_total_return / n_trades) if n_trades > 0 else 0.0,
             "gross_total_return": gross_total_return,
             "net_total_return": net_total_return,
             "buy_and_hold_gross": -0.02,
             "buy_and_hold_net": bnh_net,
             "random_baseline_mean_gross": 0.0,
-            "random_baseline_mean_net": -0.005,
+            "random_baseline_mean_net": random_net,
         }
 
     @staticmethod
@@ -447,4 +449,96 @@ class TestConclusionsGeneration:
         assert "strictly excludes 0.5000" not in report, (
             "Must not claim CI exclusion when none exist"
         )
+
+    # ------------------------------------------------------------------
+    # Test 3: best net return excludes 0-trade rows; handles all 0-trade
+    # ------------------------------------------------------------------
+
+    def test_best_net_return_excludes_zero_trade_rows(self, tmp_path: "pytest.TempPathFactory") -> None:
+        """Best net return must ignore rows with n_trades == 0."""
+        out_path = str(tmp_path / "report3.md")
+        eval_summary = [
+            self._make_eval_row(5, "logreg", auc_excludes=False),
+            self._make_eval_row(60, "logreg", auc_excludes=False),
+        ]
+        bt_results = [
+            self._make_bt_row(
+                60, "logreg", margin=0.02, net_total_return=0.0,
+                gross_total_return=0.0, n_trades=0, random_net=0.0,
+            ),
+            self._make_bt_row(
+                5, "logreg", margin=0.05, net_total_return=-0.0676,
+                gross_total_return=0.0295, n_trades=99, random_net=-0.0950,
+            ),
+            self._make_bt_row(
+                5, "logreg", margin=0.00, net_total_return=-0.9233,
+                gross_total_return=0.0233, n_trades=2589, random_net=-0.9250,
+            ),
+        ]
+
+        report = self._run_report(eval_summary, bt_results, out_path)
+        conclusions = report.split("## 9. Plain-English Conclusions")[1]
+
+        assert "-6.76% (5m logreg margin=0.05)" in conclusions
+        assert "0.00% (60m logreg margin=0.02)" not in conclusions
+
+    def test_no_trading_strategies_reported_explicitly(self, tmp_path: "pytest.TempPathFactory") -> None:
+        """When all backtest rows have n_trades == 0, conclusions must say no strategies traded."""
+        out_path = str(tmp_path / "report4.md")
+        eval_summary = [self._make_eval_row(60, "logreg", auc_excludes=False)]
+        bt_results = [
+            self._make_bt_row(
+                60, "logreg", margin=0.02, net_total_return=0.0,
+                gross_total_return=0.0, n_trades=0, random_net=0.0,
+            ),
+        ]
+
+        report = self._run_report(eval_summary, bt_results, out_path)
+        conclusions = report.split("## 9. Plain-English Conclusions")[1]
+
+        assert "no strategies executed any trades" in conclusions.lower()
+
+    # ------------------------------------------------------------------
+    # Test 4: computed margin=0.00 comparison vs random baseline
+    # ------------------------------------------------------------------
+
+    def test_random_baseline_comparison_mixed_and_differing_horizons(
+        self,
+        tmp_path: "pytest.TempPathFactory",
+    ) -> None:
+        """
+        Margin=0.00 comparison must list horizons within 1 pp of random baseline
+        and report horizons that differ by > 1 pp, never unconditionally claiming
+        indistinguishability.
+        """
+        eval_summary = [
+            self._make_eval_row(5, "gbt", auc_excludes=False),
+            self._make_eval_row(15, "rf", auc_excludes=False),
+        ]
+
+        # Case A: 5m within 1 pp (0.45 pp), 15m differs (2.20 pp)
+        bt_mixed = [
+            self._make_bt_row(5, "gbt", margin=0.00, net_total_return=-0.9205, random_net=-0.9250),
+            self._make_bt_row(15, "rf", margin=0.00, net_total_return=-0.5575, random_net=-0.5795),
+        ]
+        rep_mixed = self._run_report(eval_summary, bt_mixed, str(tmp_path / "rep_mixed.md"))
+        cost_line_mixed = [
+            line for line in rep_mixed.splitlines() if "**Cost Survival**" in line
+        ][0]
+        assert "indistinguishable" not in cost_line_mixed
+        assert "within 1 percentage point of the random-signal baseline at 5m" in cost_line_mixed
+        assert "differs by more than 1 percentage point at 15m" in cost_line_mixed
+
+        # Case B: all horizons differ by > 1 pp
+        bt_diff = [
+            self._make_bt_row(5, "gbt", margin=0.00, net_total_return=-0.80, random_net=-0.92),
+            self._make_bt_row(15, "rf", margin=0.00, net_total_return=-0.50, random_net=-0.58),
+        ]
+        rep_diff = self._run_report(eval_summary, bt_diff, str(tmp_path / "rep_diff.md"))
+        cost_line_diff = [
+            line for line in rep_diff.splitlines() if "**Cost Survival**" in line
+        ][0]
+        assert "within 1 percentage point" not in cost_line_diff
+        assert "differs from the random-signal baseline by more than 1 percentage point at 5m, 15m" in cost_line_diff
+
 
