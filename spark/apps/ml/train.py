@@ -55,6 +55,7 @@ from spark.apps.ml.features import (
     drop_null_features,
 )
 from spark.apps.ml.labels import MS_PER_MINUTE, add_labels
+from spark.apps.ml.loader import load_klines
 from spark.apps.ml.pipeline import build_feature_stages
 from spark.apps.ml.spark_session import get_spark_session
 from spark.apps.ml.splits import split_time_series
@@ -598,7 +599,7 @@ def run_training_job(
     spark_session = spark or get_spark_session(app_name="CryptoMLTrainingJob")
 
     logger.info("Loading klines dataset from: %s", input_path)
-    df = spark_session.read.parquet(input_path)
+    df = load_klines(spark_session, input_path)
 
     # Filter symbols if requested
     if symbols is not None and len(symbols) > 0 and symbols != ["all"]:

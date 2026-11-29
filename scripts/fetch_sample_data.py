@@ -26,6 +26,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from spark.apps.ml.loader import load_klines
 from spark.apps.ml.spark_session import get_spark_session
 
 logging.basicConfig(
@@ -164,7 +165,7 @@ def verify_with_spark(parquet_path: str) -> None:
 
     try:
         abs_path = os.path.abspath(parquet_path).replace("\\", "/")
-        df = spark.read.parquet(abs_path)
+        df = load_klines(spark, abs_path)
         total_count = df.count()
         logger.info("Spark read verification SUCCESS. Total rows loaded: %d", total_count)
 

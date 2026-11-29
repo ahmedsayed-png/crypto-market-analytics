@@ -26,6 +26,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", 
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from spark.apps.ml.loader import load_klines
 from spark.apps.ml.spark_session import get_spark_session
 
 logger = logging.getLogger("crypto_ml_labels")
@@ -315,7 +316,7 @@ def main() -> None:
     try:
         resolved_input = os.path.abspath(args.input).replace("\\", "/")
         logger.info("Loading klines from: %s", resolved_input)
-        df_raw = spark.read.parquet(resolved_input)
+        df_raw = load_klines(spark, resolved_input)
 
         logger.info("Generating labels for horizons %s (epsilon=%s)...", horizon_list, args.epsilon)
         df_labeled = add_labels(

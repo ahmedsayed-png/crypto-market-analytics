@@ -43,6 +43,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from spark.apps.ml.labels import MS_PER_MINUTE, add_labels
+from spark.apps.ml.loader import load_klines
 from spark.apps.ml.spark_session import get_spark_session
 
 logger = logging.getLogger("crypto_ml_features")
@@ -574,7 +575,7 @@ def inspect_features_cli(
 
     print("=" * 80)
     print(f"Loading klines from: {resolved_path}")
-    raw_df = spark.read.parquet(resolved_path)
+    raw_df = load_klines(spark, resolved_path)
     total_raw_rows = raw_df.count()
     symbols = [r["symbol"] for r in raw_df.select("symbol").distinct().collect()]
     print(f"Total raw rows: {total_raw_rows} across symbols: {symbols}")
