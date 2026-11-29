@@ -199,6 +199,10 @@ The 60m logreg model selected hyperparameters `{regParam: 0.1, elasticNetParam: 
 
 ECE (Expected Calibration Error) is lowest for `logreg` (5m: 0.016, 15m: 0.027, 60m: 0.014 — though the 60m value is trivially low due to degeneracy) and highest for `gbt` (60m: 0.097). RF and GBT compress predicted probabilities into narrower ranges than logistic regression. No model shows probabilities far from 0.5 on this sample, which is consistent with weak signal.
 
+### 6.5 Feature ablation
+
+Training RF and GBT at 5m and 15m on the sample with the four calendar features removed (`sin_minute_of_day`, `cos_minute_of_day`, `sin_day_of_week`, `cos_day_of_week`; 21 active features, same seed, same split) gave test AUC **0.5307** (5m RF), **0.5232** (5m GBT), **0.5277** (15m RF), and **0.5136** (15m GBT), versus **0.5335**, **0.5247**, **0.5258**, and **0.5327** with all 25 features (changes: −0.003, −0.002, +0.002, −0.019). These differences are within the bootstrap CI width (about ±0.017), so the faint short-horizon signal does not depend on calendar features; note that this ablation was a single run without bootstrap CIs. In addition, tree impurity importance in section 8 of `docs/ml_evaluation_report.md` overweights high-cardinality features such as `minute_of_day`, so importance rankings should not be read as evidence of signal.
+
 ---
 
 ## 7. Data Contract
