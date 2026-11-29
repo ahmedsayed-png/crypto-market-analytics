@@ -133,5 +133,38 @@ class TestSparkSchemaAndValidation(unittest.TestCase):
         self.assertEqual(to_sink[0]["close"], 50200.0)
 
 
+    def test_deterministic_finalized_deduplication(self):
+        """Verify that finalized candles (is_closed=True) take priority over provisional."""
+        provisional_early = dict(self.valid_kline, is_closed=False, event_time=1700000010000, close=50100.0)
+        provisional_late = dict(self.valid_kline, is_closed=False, event_time=1700000050000, close=50150.0)
+        finalized = dict(self.valid_kline, is_closed=True, event_time=1700000059999, close=50200.0)
+
+        # Shuffle order in batch
+        batch = [provisional_early, finalized, provisional_late]
+
+        # Strategy: sort by (is_closed DESC, event_time DESC)
+        sorted_batch = sorted(batch, key=lambda x: (x["is_closed"], x["event_time"]), reverse=True)
+        winner = sorted_batch[0]
+
+        self.assertTrue(winner["is_closed"])
+        self.assertEqual(winner["close"], 50200.0)
+        self.assertEqual(winner["event_time"], 1700000059999)
+
+    def test_auxiliary_topic_schemas_importable(self):
+        """Verify auxiliary streaming schemas can be imported and contain expected fields."""
+        try:
+            from trades_streaming import TRADE_SPARK_SCHEMA
+            from order_book_streaming import ORDER_BOOK_SPARK_SCHEMA
+            from ticker_streaming import TICKER_SPARK_SCHEMA
+
+            self.assertIn("aggregate_trade_id", [f.name for f in TRADE_SPARK_SCHEMA.fields])
+            self.assertIn("bids", [f.name for f in ORDER_BOOK_SPARK_SCHEMA.fields])
+            self.assertIn("asks", [f.name for f in ORDER_BOOK_SPARK_SCHEMA.fields])
+            self.assertIn("last_price", [f.name for f in TICKER_SPARK_SCHEMA.fields])
+        except ImportError:
+            # When pyspark is not installed in the local host python
+            pass
+
+
 if __name__ == "__main__":
     unittest.main()

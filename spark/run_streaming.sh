@@ -70,9 +70,16 @@ echo "  HDFS Checkpoint:     ${HDFS_CHECKPOINT}"
 echo "  PostgreSQL Sink:     ${ENABLE_POSTGRES_STREAMING_SINK:-false}"
 echo "=============================================================================="
 
+# Ensure Ivy directory is writable by runtime user
+mkdir -p /tmp/.ivy2
+chmod 777 /tmp/.ivy2 2>/dev/null || true
+
+STREAMING_APP="${STREAMING_APP:-/opt/spark-apps/streaming_processing.py}"
+
 # 3. Launch PySpark Structured Streaming Job
 exec spark-submit \
     --master "${SPARK_MASTER_URL}" \
+    --conf spark.jars.ivy=/tmp/.ivy2 \
     --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.3.0,org.postgresql:postgresql:42.5.4 \
     --conf spark.sql.session.timeZone=UTC \
     --conf spark.driver.host="${SPARK_DRIVER_HOST:-spark-streaming}" \
@@ -80,7 +87,7 @@ exec spark-submit \
     --conf spark.driver.port="${SPARK_DRIVER_PORT:-7078}" \
     --conf spark.blockManager.port="${SPARK_BLOCK_MANAGER_PORT:-7079}" \
     --conf spark.ui.port=4040 \
-    /opt/spark-apps/streaming_processing.py \
+    "${STREAMING_APP}" \
         --app-name "CryptoStreamingJob" \
         --kafka-bootstrap "${KAFKA_BOOTSTRAP_SERVERS}" \
         --kafka-topic "${KAFKA_TOPIC}" \

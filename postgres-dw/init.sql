@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS dim_symbol (
     created_at      TIMESTAMP DEFAULT NOW()
 );
 
--- Initial seed data for target trading pairs
+-- Initial seed data for target trading pairs (all 20 actively streamed symbols)
 INSERT INTO dim_symbol (symbol, base_asset, quote_asset) VALUES
 ('BTCUSDT', 'BTC', 'USDT'),
 ('ETHUSDT', 'ETH', 'USDT'),
@@ -23,7 +23,17 @@ INSERT INTO dim_symbol (symbol, base_asset, quote_asset) VALUES
 ('DOGEUSDT', 'DOGE', 'USDT'),
 ('AVAXUSDT', 'AVAX', 'USDT'),
 ('DOTUSDT', 'DOT', 'USDT'),
-('LINKUSDT', 'LINK', 'USDT')
+('LINKUSDT', 'LINK', 'USDT'),
+('LTCUSDT', 'LTC', 'USDT'),
+('TRXUSDT', 'TRX', 'USDT'),
+('SHIBUSDT', 'SHIB', 'USDT'),
+('ATOMUSDT', 'ATOM', 'USDT'),
+('UNIUSDT', 'UNI', 'USDT'),
+('ETCUSDT', 'ETC', 'USDT'),
+('FILUSDT', 'FIL', 'USDT'),
+('APTUSDT', 'APT', 'USDT'),
+('NEARUSDT', 'NEAR', 'USDT'),
+('MATICUSDT', 'MATIC', 'USDT')
 ON CONFLICT (symbol) DO NOTHING;
 
 -- 2. Fact Table: 1-Minute Candlestick (Kline) Metrics
@@ -75,6 +85,39 @@ CREATE TABLE IF NOT EXISTS fact_predictions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_predictions_symbol_time ON fact_predictions (symbol, open_time DESC);
+
+-- 5. Fact Table: Real-Time Market Trades (Optional Structured Storage)
+CREATE TABLE IF NOT EXISTS fact_market_trades (
+    trade_id                BIGINT NOT NULL,
+    symbol                  VARCHAR(20) NOT NULL,
+    price                   NUMERIC(18, 8) NOT NULL,
+    quantity                NUMERIC(24, 8) NOT NULL,
+    quote_quantity          NUMERIC(24, 8) NOT NULL,
+    trade_time              TIMESTAMP NOT NULL,
+    is_buyer_maker          BOOLEAN NOT NULL,
+    processed_at            TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (symbol, trade_id)
+);
+CREATE INDEX IF NOT EXISTS idx_trades_time_symbol ON fact_market_trades (trade_time DESC, symbol);
+
+-- 6. Fact Table: 24h Ticker Statistics Snapshots
+CREATE TABLE IF NOT EXISTS fact_ticker_snapshots (
+    snapshot_time           TIMESTAMP NOT NULL,
+    symbol                  VARCHAR(20) NOT NULL,
+    price_change            NUMERIC(18, 8),
+    price_change_pct        NUMERIC(10, 4),
+    weighted_avg_price      NUMERIC(18, 8),
+    open_price              NUMERIC(18, 8),
+    high_price              NUMERIC(18, 8),
+    low_price               NUMERIC(18, 8),
+    last_price              NUMERIC(18, 8) NOT NULL,
+    volume                  NUMERIC(24, 8),
+    quote_volume            NUMERIC(24, 8),
+    total_trades_24h        BIGINT,
+    processed_at            TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (symbol, snapshot_time)
+);
+CREATE INDEX IF NOT EXISTS idx_ticker_time_symbol ON fact_ticker_snapshots (snapshot_time DESC, symbol);
 
 -- ------------------------------------------------------------------------------
 -- Analytical Views for Apache Superset Dashboards

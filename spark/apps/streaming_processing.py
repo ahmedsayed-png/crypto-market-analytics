@@ -6,11 +6,13 @@ Apache Spark Structured Streaming Pipeline for Crypto Market Analytics.
 Responsibilities:
 1. Consume live streaming Kline events from Kafka topic 'crypto_klines_streaming'.
 2. Watermarking and event-time parsing using canonical Kline schema.
-3. Validate and filter corrupt / non-compliant records.
-4. Structured Parquet sink to separate HDFS streaming path with Snappy compression.
-5. Persistent checkpointing in HDFS for fault tolerance and recovery.
-6. Optional micro-batch sink to PostgreSQL Data Warehouse ('fact_klines_min').
-7. Bounded smoke-test mode (Trigger.AvailableNow / timeout) for safe testing.
+3. Validate and filter corrupt / non-compliant records, with quarantine routing.
+4. Deterministic window-based deduplication ensuring finalized candles (is_closed=True)
+   are never dropped or overwritten by provisional updates.
+5. Structured Parquet sink to separate HDFS streaming path with Snappy compression.
+6. Persistent checkpointing in HDFS for fault tolerance and recovery.
+7. Micro-batch sink to PostgreSQL Data Warehouse ('fact_klines_min') for finalized candles.
+8. Comprehensive operational metrics logging per micro-batch.
 ==============================================================================
 """
 
@@ -18,9 +20,10 @@ import argparse
 import logging
 import os
 import sys
+import time
 from typing import Optional
 
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.streaming import StreamingQuery
 from pyspark.sql.types import (
@@ -102,26 +105,68 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
             .load()
         )
 
-        # 2. Parse Value with Schema
+        # 2. Extract metadata and parse JSON value
         df_parsed = df_stream_raw.select(
-            F.col("key").cast("string").alias("symbol_key"),
+            F.col("key").cast("string").alias("kafka_key"),
+            F.col("topic"),
+            F.col("partition"),
+            F.col("offset"),
+            F.col("timestamp").alias("kafka_timestamp"),
+            F.col("value").cast("string").alias("raw_value"),
             F.from_json(F.col("value").cast("string"), CANONICAL_KLINE_SPARK_SCHEMA).alias("kline"),
         )
 
-        # 3. Filter Valid Messages
+        # 3. Comprehensive Data Quality and Validation Rules
         is_valid = (
             F.col("kline.symbol").isNotNull()
+            & (F.length(F.trim(F.col("kline.symbol"))) > 0)
             & F.col("kline.open_time").isNotNull()
             & (F.col("kline.open_time") > 0)
+            & F.col("kline.close_time").isNotNull()
+            & (F.col("kline.close_time") >= F.col("kline.open_time"))
+            & F.col("kline.open").isNotNull()
+            & (F.col("kline.open") > 0)
+            & F.col("kline.high").isNotNull()
+            & (F.col("kline.high") >= F.col("kline.low"))
+            & (F.col("kline.high") >= F.col("kline.open"))
+            & (F.col("kline.high") >= F.col("kline.close"))
+            & F.col("kline.low").isNotNull()
+            & (F.col("kline.low") <= F.col("kline.open"))
+            & (F.col("kline.low") <= F.col("kline.close"))
+            & (F.col("kline.low") > 0)
             & F.col("kline.close").isNotNull()
-            & (F.col("kline.close") >= 0)
+            & (F.col("kline.close") > 0)
             & F.col("kline.volume").isNotNull()
             & (F.col("kline.volume") >= 0)
+            & F.col("kline.quote_volume").isNotNull()
+            & (F.col("kline.quote_volume") >= 0)
+            & F.col("kline.number_of_trades").isNotNull()
+            & (F.col("kline.number_of_trades") >= 0)
         )
-        df_valid_stream = df_parsed.filter(is_valid)
 
-        # 4. Standardize Columns and Event Time
-        df_transformed = df_valid_stream.select(
+        # Derive rejection reason for quarantined records
+        rejection_reason = (
+            F.when(F.col("kline.symbol").isNull(), F.lit("MISSING_SYMBOL"))
+            .when(F.col("kline.open_time").isNull() | (F.col("kline.open_time") <= 0), F.lit("INVALID_OPEN_TIME"))
+            .when(F.col("kline.close_time") < F.col("kline.open_time"), F.lit("CLOSE_TIME_BEFORE_OPEN_TIME"))
+            .when(F.col("kline.open").isNull() | (F.col("kline.open") <= 0), F.lit("NON_POSITIVE_OPEN_PRICE"))
+            .when(F.col("kline.high") < F.col("kline.low"), F.lit("HIGH_LESS_THAN_LOW"))
+            .when((F.col("kline.high") < F.col("kline.open")) | (F.col("kline.high") < F.col("kline.close")), F.lit("HIGH_BOUND_VIOLATION"))
+            .when((F.col("kline.low") > F.col("kline.open")) | (F.col("kline.low") > F.col("kline.close")), F.lit("LOW_BOUND_VIOLATION"))
+            .when(F.col("kline.volume") < 0, F.lit("NEGATIVE_VOLUME"))
+            .when(F.col("kline").isNull(), F.lit("MALFORMED_JSON_PAYLOAD"))
+            .otherwise(F.lit("GENERAL_VALIDATION_FAILURE"))
+        )
+
+        df_validated = df_parsed.select(
+            F.col("kafka_key"),
+            F.col("topic"),
+            F.col("partition"),
+            F.col("offset"),
+            F.col("kafka_timestamp"),
+            F.col("raw_value"),
+            is_valid.alias("is_valid"),
+            F.when(~is_valid, rejection_reason).otherwise(F.lit(None)).alias("rejection_reason"),
             F.upper(F.trim(F.col("kline.symbol"))).alias("symbol"),
             F.coalesce(F.col("kline.interval"), F.lit("1m")).alias("interval"),
             F.col("kline.open_time"),
@@ -143,47 +188,118 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
             F.coalesce(F.col("kline.event_time"), F.col("kline.close_time")).alias("event_time"),
             F.lit("realtime").alias("data_source"),
             F.current_timestamp().alias("processed_at"),
-        ).withColumn("kline_date", F.to_date(F.col("open_time_dt")))
+            F.to_date((F.col("kline.open_time") / 1000.0).cast(TimestampType())).alias("kline_date"),
+        )
 
-        # Define 10-minute watermark on open_time_dt for late arrival handling
-        df_watermarked = df_transformed.withWatermark("open_time_dt", "10 minutes")
+        # 4. Watermarking on open_time_dt (10-minute late arrival tolerance)
+        df_watermarked = df_validated.withWatermark("open_time_dt", "10 minutes")
 
         hdfs_sink_path = f"{args.hdfs_namenode.rstrip('/')}/{args.hdfs_output_path.lstrip('/')}"
+        hdfs_rejected_path = f"{args.hdfs_namenode.rstrip('/')}/{args.hdfs_rejected_path.lstrip('/')}"
+        hdfs_provisional_path = f"{args.hdfs_namenode.rstrip('/')}/{args.hdfs_provisional_path.lstrip('/')}"
         checkpoint_path = f"{args.hdfs_namenode.rstrip('/')}/{args.hdfs_checkpoint_path.lstrip('/')}"
 
         logger.info("Configuring streaming sink to HDFS: %s (checkpoint: %s)", hdfs_sink_path, checkpoint_path)
 
         def write_micro_batch(batch_df, batch_id):
-            """Micro-batch handler writing to HDFS Parquet and optionally PostgreSQL DW."""
-            record_count = batch_df.count()
-            logger.info("Processing streaming micro-batch #%d: %d records", batch_id, record_count)
+            """
+            Micro-batch handler executing:
+            1. Quarantine of malformed/invalid records to HDFS rejected path.
+            2. Deterministic deduplication ensuring finalized candles take precedence over provisional.
+            3. Writing clean finalized candles to HDFS Parquet lake.
+            4. Writing to PostgreSQL DW fact_klines_min (if enabled).
+            """
+            batch_start_time = time.time()
+            total_records = batch_df.count()
 
-            if record_count == 0:
+            if total_records == 0:
+                logger.info("[Batch #%d] 0 records received.", batch_id)
                 return
 
-            # Deduplicate within batch by (symbol, open_time)
-            batch_unique = batch_df.dropDuplicates(["symbol", "open_time"])
+            # Separate valid from rejected
+            df_rejected = batch_df.filter(F.col("is_valid") == False)
+            df_valid = batch_df.filter(F.col("is_valid") == True)
 
-            # 1. Write Parquet to HDFS (preserves full streaming lake including provisional updates)
-            (
-                batch_unique.write
-                .mode("append")
-                .format("parquet")
-                .partitionBy("symbol", "kline_date")
-                .save(hdfs_sink_path)
+            rejected_count = df_rejected.count()
+            valid_count = df_valid.count()
+
+            # 1. Quarantine Rejected Records
+            if rejected_count > 0:
+                logger.warning("[Batch #%d] Quarantining %d malformed records to: %s", batch_id, rejected_count, hdfs_rejected_path)
+                (
+                    df_rejected.select(
+                        "kafka_key", "topic", "partition", "offset", "kafka_timestamp", "raw_value", "rejection_reason", "processed_at"
+                    )
+                    .write
+                    .mode("append")
+                    .format("json")
+                    .save(hdfs_rejected_path)
+                )
+
+            if valid_count == 0:
+                logger.info("[Batch #%d] 0 valid records remaining after validation.", batch_id)
+                return
+
+            # 2. Deterministic Deduplication:
+            # Rank within (symbol, open_time) by is_closed DESC, event_time DESC.
+            # Finalized candles (is_closed=True) ALWAYS take precedence over provisional (is_closed=False).
+            window_spec = Window.partitionBy("symbol", "open_time").orderBy(
+                F.col("is_closed").desc(),
+                F.col("event_time").desc(),
+            )
+            df_deduped = (
+                df_valid
+                .withColumn("_row_num", F.row_number().over(window_spec))
+                .filter(F.col("_row_num") == 1)
+                .drop("_row_num")
             )
 
-            # 2. Write to PostgreSQL DW if enabled (ONLY sink completed/closed candles to fact_klines_min)
-            if args.enable_postgres:
-                batch_closed = batch_unique.filter(F.col("is_closed") == True)
-                closed_count = batch_closed.count()
-                if closed_count == 0:
-                    logger.info("Micro-batch #%d: 0 closed candles (all provisional). Skipping PostgreSQL DW sink.", batch_id)
-                    return
+            df_finalized = df_deduped.filter(F.col("is_closed") == True)
+            df_provisional = df_deduped.filter(F.col("is_closed") == False)
 
+            finalized_count = df_finalized.count()
+            provisional_count = df_provisional.count()
+            deduped_count = df_deduped.count()
+
+            # 3. Write Finalized Candles to HDFS Parquet Lake
+            # Output fields matching analytical schema
+            kline_columns = [
+                "symbol", "interval", "open_time", "open_time_dt", "open", "high", "low", "close",
+                "volume", "close_time", "close_time_dt", "quote_volume", "quote_asset_volume",
+                "number_of_trades", "taker_buy_volume", "taker_buy_base_volume", "taker_buy_quote_volume",
+                "is_closed", "event_time", "data_source", "processed_at", "kline_date"
+            ]
+
+            hdfs_written = 0
+            if finalized_count > 0:
+                (
+                    df_finalized.select(*kline_columns)
+                    .write
+                    .mode("append")
+                    .format("parquet")
+                    .partitionBy("symbol", "kline_date")
+                    .save(hdfs_sink_path)
+                )
+                hdfs_written = finalized_count
+
+            # 4. Optional: Save provisional updates if requested
+            if args.save_provisional and provisional_count > 0:
+                (
+                    df_provisional.select(*kline_columns)
+                    .write
+                    .mode("append")
+                    .format("parquet")
+                    .partitionBy("symbol", "kline_date")
+                    .save(hdfs_provisional_path)
+                )
+
+            # 5. Write to PostgreSQL DW if enabled (ONLY finalized candles)
+            postgres_written = 0
+            if args.enable_postgres and finalized_count > 0:
                 pg_url = f"jdbc:postgresql://{args.postgres_host}:{args.postgres_port}/{args.postgres_db}"
                 pg_table = "fact_klines_min"
-                pg_batch = batch_closed.select(
+
+                pg_batch = df_finalized.select(
                     F.col("open_time_dt").alias("open_time"),
                     "symbol",
                     "open",
@@ -199,7 +315,7 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
                 )
 
                 try:
-                    # Idempotent anti-join against existing keys to avoid duplicates on micro-batch retry
+                    # Idempotent anti-join against existing keys to avoid primary key collisions
                     existing_keys_df = (
                         batch_df.sparkSession.read.format("jdbc")
                         .option("url", pg_url)
@@ -224,12 +340,21 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
                             .mode("append")
                             .save()
                         )
-                        logger.info("Micro-batch #%d successfully sinked %d records to PostgreSQL table '%s'", batch_id, to_insert_count, pg_table)
+                        postgres_written = to_insert_count
+                        logger.info("[Batch #%d] Successfully inserted %d finalized records into PostgreSQL '%s'", batch_id, to_insert_count, pg_table)
                     else:
-                        logger.info("Micro-batch #%d: all %d records already present in PostgreSQL table '%s'", batch_id, record_count, pg_table)
+                        logger.info("[Batch #%d] All %d finalized records already exist in PostgreSQL '%s' (idempotent skip)", batch_id, finalized_count, pg_table)
                 except Exception as exc:
-                    logger.error("PostgreSQL sink error in micro-batch #%d: %s", batch_id, exc)
+                    logger.error("[Batch #%d] PostgreSQL sink error: %s", batch_id, exc)
                     raise RuntimeError(f"PostgreSQL streaming sink failure in micro-batch #{batch_id}: {exc}") from exc
+
+            duration_s = time.time() - batch_start_time
+            logger.info(
+                "[Batch #%d COMPLETED in %.2fs] Input: %d | Valid: %d | Rejected: %d | "
+                "Finalized: %d | Provisional: %d | HDFS Written: %d | PostgreSQL Written: %d",
+                batch_id, duration_s, total_records, valid_count, rejected_count,
+                finalized_count, provisional_count, hdfs_written, postgres_written,
+            )
 
         # 5. Start Streaming Query
         writer = (
@@ -239,13 +364,11 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
         )
 
         if args.smoke_test:
-            # Bounded smoke test mode: processes all available data and stops
             logger.info("Executing streaming pipeline in bounded SMOKE TEST mode (Trigger.AvailableNow)...")
             query = writer.trigger(availableNow=True).start()
             query.awaitTermination()
             logger.info("Bounded smoke test completed successfully.")
         else:
-            # Continuous streaming execution with specified trigger interval
             logger.info("Starting continuous streaming query (trigger: %s)...", args.trigger_interval)
             query = writer.trigger(processingTime=args.trigger_interval).start()
             if args.timeout_seconds:
@@ -292,7 +415,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--hdfs-output-path",
         default=os.environ.get("HDFS_STREAMING_OUTPUT", "/data/crypto/streaming/klines"),
-        help="HDFS directory for real-time Parquet stream",
+        help="HDFS directory for real-time Parquet stream (finalized candles)",
+    )
+    parser.add_argument(
+        "--hdfs-rejected-path",
+        default=os.environ.get("HDFS_STREAMING_REJECTED", "/data/crypto/streaming/rejected"),
+        help="HDFS directory for quarantined malformed records",
+    )
+    parser.add_argument(
+        "--hdfs-provisional-path",
+        default=os.environ.get("HDFS_STREAMING_PROVISIONAL", "/data/crypto/streaming/provisional"),
+        help="HDFS directory for optional provisional candle updates",
+    )
+    parser.add_argument(
+        "--save-provisional",
+        action="store_true",
+        default=os.environ.get("SAVE_PROVISIONAL_UPDATES", "false").lower() in ("true", "1", "yes"),
+        help="Whether to persist in-progress provisional candles to HDFS provisional path",
     )
     parser.add_argument(
         "--hdfs-checkpoint-path",

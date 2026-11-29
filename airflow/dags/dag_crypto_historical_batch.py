@@ -79,6 +79,7 @@ with DAG(
     spark_submit_command = """
     spark-submit \
         --master "${SPARK_MASTER:-spark://spark-master:7077}" \
+        --conf spark.jars.ivy=/tmp/.ivy2 \
         --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.3.0,org.postgresql:postgresql:42.5.4 \
         --conf spark.sql.session.timeZone=UTC \
         /opt/spark-apps/historical_processing.py \
