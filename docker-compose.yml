@@ -28,6 +28,7 @@ volumes:
   kafka_data:
   postgres_dw_data:
   superset_home:
+  ivy_cache:
 
 services:
   # -------------------------------------------------------------------------
@@ -96,6 +97,52 @@ services:
       - ./spark/apps:/opt/spark-apps
     networks: [crypto-net]
 
+  # -------------------------------------------------------------------------
+  # Persistent Spark Structured Streaming Service
+  # -------------------------------------------------------------------------
+  spark-streaming:
+    image: crypto-airflow:local
+    container_name: spark-streaming
+    hostname: spark-streaming
+    restart: unless-stopped
+    depends_on:
+      spark-master:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+      kafka:
+        condition: service_started
+      namenode:
+        condition: service_healthy
+      datanode:
+        condition: service_healthy
+    environment:
+      - SPARK_MASTER=spark://spark-master:7077
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - KAFKA_TOPIC_STREAMING=${KAFKA_TOPIC_STREAMING_KLINES:-crypto_klines_streaming}
+      - HDFS_NAMENODE=${HDFS_NAMENODE:-hdfs://namenode:9000}
+      - HDFS_STREAMING_OUTPUT=/data/crypto/streaming/klines
+      - HDFS_STREAMING_CHECKPOINT=/data/crypto/checkpoints/streaming_klines_continuous
+      - STREAMING_TRIGGER_INTERVAL=${STREAMING_TRIGGER_INTERVAL:-10 seconds}
+      - STREAMING_STARTING_OFFSETS=${STREAMING_STARTING_OFFSETS:-latest}
+      - ENABLE_POSTGRES_STREAMING_SINK=${ENABLE_POSTGRES_STREAMING_SINK:-false}
+      - POSTGRES_DW_HOST=postgres-dw
+      - POSTGRES_DW_PORT=5432
+      - POSTGRES_DW_DB=crypto_dw
+      - POSTGRES_DW_USER=crypto_admin
+      - POSTGRES_DW_PASSWORD=${POSTGRES_DW_PASSWORD:-crypto_secure_password_123}
+      - SPARK_DRIVER_HOST=spark-streaming
+      - SPARK_DRIVER_PORT=7078
+      - SPARK_BLOCK_MANAGER_PORT=7079
+    entrypoint: ["/bin/bash", "/opt/spark/run_streaming.sh"]
+    ports:
+      - "${SPARK_STREAMING_UI_PORT:-4040}:4040"
+    volumes:
+      - ./spark/apps:/opt/spark-apps:ro
+      - ./spark/run_streaming.sh:/opt/spark/run_streaming.sh:ro
+      - ivy_cache:/home/airflow/.ivy2
+    networks: [crypto-net]
+
   jupyter:
     build:
       context: ./jupyter
@@ -128,7 +175,7 @@ services:
       - KAFKA_NODE_ID=1
       - KAFKA_PROCESS_ROLES=broker,controller
       - KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
-      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092,EXTERNAL://100.100.66.29:9094
       - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
       - KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
       - KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
@@ -139,6 +186,7 @@ services:
       - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1
       - KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0
       - CLUSTER_ID=crypto-analytics-kraft-cluster-01
+      - KAFKA_LOG_DIRS=/var/lib/kafka/data
     ports:
       - "${KAFKA_INTERNAL_PORT}:9092"
       - "${KAFKA_EXTERNAL_PORT}:9094"
@@ -184,6 +232,7 @@ services:
         condition: service_completed_successfully
     environment:
       - RUN_MODE=${RUN_MODE:-streaming}
+      - FORCE_RUN=${FORCE_RUN:-false}
       - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS}
       - KAFKA_TOPIC_HISTORICAL_KLINES=${KAFKA_TOPIC_HISTORICAL_KLINES:-crypto_klines_historical}
       - KAFKA_TOPIC_STREAMING_KLINES=${KAFKA_TOPIC_STREAMING_KLINES:-crypto_klines_streaming}
@@ -198,6 +247,8 @@ services:
       - BINANCE_WS_URL=${BINANCE_WS_URL}
     volumes:
       - ./producer:/app
+      - ./kafka:/app/kafka:ro
+      - ./tests:/app/tests:ro
     networks: [crypto-net]
 
   # -------------------------------------------------------------------------
@@ -258,6 +309,8 @@ services:
       - ./airflow/logs:/opt/airflow/logs
       - ./airflow/plugins:/opt/airflow/plugins
       - ./spark/apps:/opt/spark-apps:ro
+      - ./producer:/opt/airflow/producer:ro
+      - ivy_cache:/home/airflow/.ivy2
     networks: [crypto-net]
 
   airflow-scheduler:
@@ -279,6 +332,8 @@ services:
       - ./airflow/logs:/opt/airflow/logs
       - ./airflow/plugins:/opt/airflow/plugins
       - ./spark/apps:/opt/spark-apps:ro
+      - ./producer:/opt/airflow/producer:ro
+      - ivy_cache:/home/airflow/.ivy2
     networks: [crypto-net]
 
   # -------------------------------------------------------------------------
@@ -317,10 +372,12 @@ services:
         condition: service_completed_successfully
     environment:
       - SUPERSET_SECRET_KEY=${SUPERSET_SECRET_KEY}
+      - SUPERSET_ADMIN_USERNAME=${SUPERSET_ADMIN_USERNAME:-${SUPERSET_ADMIN_USER:-admin}}
     ports:
       - "${SUPERSET_PORT}:8088"
     volumes:
       - superset_home:/app/superset_home
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
     networks: [crypto-net]
 
   superset-init:
@@ -333,9 +390,10 @@ services:
     depends_on: [postgres-dw]
     environment:
       - SUPERSET_SECRET_KEY=${SUPERSET_SECRET_KEY}
-      - SUPERSET_ADMIN_USER=${SUPERSET_ADMIN_USER}
-      - SUPERSET_ADMIN_PASSWORD=${SUPERSET_ADMIN_PASSWORD}
-      - SUPERSET_ADMIN_EMAIL=${SUPERSET_ADMIN_EMAIL}
+      - SUPERSET_ADMIN_USERNAME=${SUPERSET_ADMIN_USERNAME:-${SUPERSET_ADMIN_USER:-admin}}
+      - SUPERSET_ADMIN_USER=${SUPERSET_ADMIN_USER:-${SUPERSET_ADMIN_USERNAME:-admin}}
+      - SUPERSET_ADMIN_PASSWORD=${SUPERSET_ADMIN_PASSWORD:-admin}
+      - SUPERSET_ADMIN_EMAIL=${SUPERSET_ADMIN_EMAIL:-admin@example.com}
       - POSTGRES_DW_DB=${POSTGRES_DW_DB}
       - POSTGRES_DW_USER=${POSTGRES_DW_USER}
       - POSTGRES_DW_PASSWORD=${POSTGRES_DW_PASSWORD}
@@ -343,4 +401,5 @@ services:
     volumes:
       - superset_home:/app/superset_home
       - ./superset/bootstrap.sh:/app/bootstrap.sh:ro
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
     networks: [crypto-net]
