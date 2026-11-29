@@ -1,20 +1,21 @@
 # ML Layer Overview — Real-Time Cryptocurrency Market Analytics
 
-*Last updated: 2026-10-31 | Branch: `feat/ml-evaluation` → merged into `docs/ml-overview`*
+*Last updated: 2026-10-31*
 
 ---
 
 ## 1. Purpose and Scope
 
-The ML layer provides **binary price-direction forecasts** at three forward horizons (5, 15, and 60 minutes) for individual cryptocurrency symbols. It is self-contained: the only upstream dependency is the canonical kline Parquet dataset produced by the pipeline; all ML outputs (fitted models, test predictions, metadata) are written to `data/models/`. Downstream sinks (PostgreSQL `fact_predictions` table, Airflow retraining DAG) are **not yet implemented** — they depend on pipeline changes agreed with the teammate (see §10).
+The ML layer provides **binary price-direction forecasts** at three forward horizons (5, 15, and 60 minutes) for individual cryptocurrency symbols. It is self-contained: the only upstream dependency is the canonical kline Parquet dataset produced by the pipeline; all ML outputs (fitted models, test predictions, metadata) are written to `data/models/`. Downstream sinks (PostgreSQL `fact_predictions` table, Airflow retraining DAG) are **not yet implemented** — they depend on open pipeline and schema decisions with the teammate (see §10).
 
 ```
 HDFS / local Parquet (klines)
         │
         ▼
- scripts/fetch_sample_data.py      ← one-time data ingestion (sample or full)
+ scripts/fetch_sample_data.py      ← sample-data helper (full data comes from the pipeline's HDFS Parquet)
         │
         ▼
+ spark/apps/ml/loader.py           ← unified kline loader (1m + is_closed filter, dedup, schema check)
  spark/apps/ml/features.py         ← gap-safe scale-free feature engineering
  spark/apps/ml/labels.py           ← gap-safe multi-horizon binary labels
         │
@@ -122,8 +123,8 @@ All split boundaries are computed as **global quantiles** of `open_time` across 
 ### 4.2 Why not `CrossValidator` or random splits?
 
 - Random splits destroy temporal ordering; a label at time $t$ can land in train while its future return at $t+h$ lands in test — a direct look-ahead leak.
-- `CrossValidator` with time-series data re-shuffles folds randomly in Spark MLlib, introducing the same problem.
-- The implemented approach is a single explicit chronological split with a per-horizon purge, matching quantitative finance walk-forward standards.
+- Spark MLlib's `CrossValidator` and `TrainValidationSplit` assign rows to folds at random unless an explicit `foldCol` is supplied, introducing the same temporal leakage on time-series data.
+- The implemented approach is a single chronological holdout with purge (not walk-forward), using an explicit per-horizon embargo at both split boundaries.
 
 ### 4.3 Scaler and class weights
 
@@ -184,15 +185,15 @@ The evaluation is model-agnostic: `evaluate.py` reads only `test_predictions.par
 | 60m | gbt | 0.5053 | [0.4627, 0.5478] | No | 0.5013 | 0.5138 |
 
 **Key observations** (stated without claiming statistical significance beyond the CI evidence):
-- At 5m, all three models and at 15m two of three (rf, gbt) have 95% CIs that exclude 0.5 on this test window. The absolute AUC margins are small (0.52–0.53). Whether this persists on the full dataset is unknown.
+- At 5m, all three models and at 15m two of three (rf, gbt) have 95% CIs that exclude 0.5 on this test window. The absolute AUC margins are small (0.52–0.53). Because 9 models were compared on a short window, a few CIs excluding 0.5 can occur by chance, and whether this persists on the full dataset is unknown.
 - At 60m, no model's CI excludes 0.5. Signal appears to decay to chance at this horizon on the sample data.
 - **Time-slice stability**: 4-quartile AUC standard deviations range from 0.008 (5m gbt) to 0.073 (60m rf). The 15m logistic regression shows high quartile-to-quartile variance (std = 0.048), indicating unstable signal across the test window.
-- Buy-and-hold (net, after one entry and one exit fee of 5 bps each) lost **−3.56%** in the 5m test window, **−3.40%** in the 15m test window, and **−3.94%** in the 60m test window (B&H Net Ret column in the report).
-- **No backtest is net-positive after fees** (5.0 bps per side / 10 bps round-trip). Gross returns for several configurations are modestly positive (e.g. 5m GBT: +6.04% gross, 5m logreg: +2.33% gross, 15m RF: +5.04% gross), but the gross edge per trade is tiny — at 5m (margin=0.00) mean net return per trade is approximately −9.8 to −10.0 bps against the 10 bps round-trip cost, implying a mean gross edge of roughly +0.1 to +0.2 bps per trade, about 50× too small to cover costs. Fee drag drives all net returns deeply negative across all 27 tested combinations (margin ∈ {0.00, 0.02, 0.05}). At margin=0.00, the models' net total returns at 5m (−92.05% to −92.48%) are indistinguishable from the random-signal baseline (−92.50%).
+- Buy-and-hold (equal-weighted mean across symbols, applying multiplicative entry and exit fees of 5 bps each: $(1 - f) \cdot (p_{\text{end}} / p_{\text{start}}) \cdot (1 - f) - 1$ with $f = 0.0005$) lost **−3.56%** in the 5m test window, **−3.40%** in the 15m test window, and **−3.94%** in the 60m test window (B&H Net Ret column in the report).
+- **No backtest is net-positive after fees** (5.0 bps per side / 10 bps round-trip). Gross returns for several configurations are modestly positive (e.g. 5m GBT: +6.04% gross, 5m logreg: +2.33% gross, 15m RF: +5.04% gross), but the gross edge per trade is tiny — at 5m (margin=0.00) mean net return per trade is approximately −9.8 to −10.0 bps against the 10 bps round-trip cost, implying a mean gross edge of roughly +0.1 to +0.2 bps per trade, about 50× too small to cover costs. Fee drag drives all net returns negative or zero across all 27 combinations (the 60m logreg takes no trades at margins 0.02 and 0.05). At margin=0.00, the best model's net return is within 1 percentage point of the random-signal baseline at 5m (−92.05% vs. −92.50%), and differs by more than 1 percentage point at 15m (−55.75% vs. −57.95%) and 60m (−14.72% vs. −19.68%).
 
 ### 6.3 Degenerate 60m logistic regression
 
-The 60m logreg model selected hyperparameters `{regParam: 0.1, elasticNetParam: 0.5}`. This combination (L1/L2 elastic net with regParam=0.1 on StandardScaler-normalised inputs) shrinks all 25 coefficients to exactly 0.0 (fitted intercept ≈ 3.93 × 10⁻¹³). The model outputs a constant probability for every row, producing AUC = 0.5000 and an F1 of 0.654 (from always predicting the majority class by default threshold). This is a known consequence of the tuning grid; the less-regularised candidate (`regParam: 0.01, elasticNetParam: 0.1`) also achieved AUC = 0.5000 on the validation split, so both candidates tied and the more regularised one was retained. An expanded tuning grid or reduced regularisation should be evaluated on the full dataset.
+The 60m logreg model selected hyperparameters `{regParam: 0.1, elasticNetParam: 0.5}`. This combination (L1/L2 elastic net with regParam=0.1 on StandardScaler-normalised inputs) shrinks all 25 coefficients to exactly 0.0 (fitted intercept ≈ 3.93 × 10⁻¹³). Because the intercept is positive, the model outputs a constant probability slightly above 0.5 and always predicts UP (the training majority class), producing AUC = 0.5000. In the test window, however, UP was the minority class (about 48.6% UP), so test accuracy (0.4862) falls below the oracle-majority accuracy (0.5138). The report's F1 of 0.6543 (0.654) is the class-1 F1 for all-UP predictions, whereas `train.py`'s console table showed 0.3181, which is Spark MLlib's weighted F1 (a different metric). This is a known consequence of the tuning grid; the less-regularised candidate (`regParam: 0.01, elasticNetParam: 0.1`) also achieved AUC = 0.5000 on the validation split, so both candidates tied and the more regularised one was retained. An expanded tuning grid or reduced regularisation should be evaluated on the full dataset.
 
 ### 6.4 Calibration
 
@@ -218,7 +219,13 @@ The minimum required columns (from [`features.py`](../../spark/apps/ml/features.
 | `number_of_trades` | `long` | Trade count per candle |
 | `taker_buy_base_volume` | `double` | Taker buy volume |
 
-Additional pipeline columns (`close_time`, `quote_asset_volume`, `taker_buy_quote_volume`, `data_source`, `ingested_at`, `open_time_dt`, `close_time_dt`, `kline_date`) are accepted but not used by the ML layer.
+Additional pipeline columns from the legacy sample schema (`close_time`, `quote_asset_volume`, `taker_buy_quote_volume`, `data_source`, `ingested_at`, `open_time_dt`, `close_time_dt`, `kline_date`) and from the teammate's unified historical/streaming schema (`interval`, `quote_volume`, `taker_buy_volume`, `is_closed`, `event_time`, `source`, `processed_at` — note that `ingested_at` is absent in the teammate's historical Parquet) are accepted without breaking the ML layer.
+
+**Unified loader rules** ([`load_klines(spark, path)`](../../spark/apps/ml/loader.py)): all ML kline reads (`train.py`, the `features.py` and `labels.py` CLIs, and `scripts/fetch_sample_data.py`) route through `load_klines`, which enforces:
+1. **Minimal required schema**: validates only the 9 columns listed above (does not require `ingested_at`, `data_source`, `interval`, or `is_closed`) and raises a `ValueError` listing any missing required columns.
+2. **1-minute interval filter**: if an `interval` column is present, keeps only `interval == '1m'` and logs how many non-1m rows were dropped.
+3. **Closed-candle filter**: if an `is_closed` column is present, keeps only `is_closed == true` (dropping provisional streaming updates).
+4. **Deduplication**: deduplicates on `(symbol, open_time)`, keeping the row with the latest `event_time` (and `processed_at` as tie-breaker / fallback) when those columns are present.
 
 ### 7.2 Output: prediction Parquet schema (`prediction_schema_version: "1.0.0"`)
 
@@ -257,12 +264,12 @@ data/models/
 
 ### 8.1 Environment setup
 
-> **Windows:** all commands below use `.\.venv\Scripts\python.exe` to invoke the venv Python directly. Activate the venv first (`.\venv\Scripts\Activate.ps1`) or prefix every `python` call with `.\.venv\Scripts\python.exe`.
+> **Windows:** all commands below use `.\.venv\Scripts\python.exe` to invoke the venv Python directly. Activate the venv first (`.\.venv\Scripts\Activate.ps1`) or prefix every `python` call with `.\.venv\Scripts\python.exe`.
 
 ```powershell
 # Python 3.10 required (matches PySpark 3.3.0 runtime)
 python -m venv .venv
-.venv\Scripts\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements-ml.txt
 ```
 
@@ -314,9 +321,9 @@ This reads only Parquet prediction files and JSON metadata; it does not reload o
 
 3. **Short test window.** The 15% test split covers approximately 4.5 days. Even with block bootstrapping, CIs computed on ~4.5 days of two correlated symbols carry substantial sampling uncertainty. The full-dataset run is required before making claims about short-horizon signal.
 
-4. **Streaming inference requires a lookback buffer.** The feature engineering is batch-only as implemented. For production streaming inference, each symbol needs a circular buffer of at least **61 closed bars** before any prediction can be made (the warm-up length of `realized_vol_60`). Streaming consumers must also ingest only **closed candles** — using a partially-formed candle as the current bar introduces look-ahead bias. A closed-candle filter in the WebSocket producer is required (agreed with teammate; not yet implemented).
+4. **Streaming inference requires a lookback buffer and closed-candle filtering.** The feature engineering is batch-only as implemented. For production streaming inference, each symbol needs a circular buffer of at least **61 closed bars** before any prediction can be made (the warm-up length of `realized_vol_60`). The pipeline now publishes both provisional and closed candles with an `is_closed` flag; the PostgreSQL sink keeps only closed candles, while the HDFS streaming lake keeps provisional updates. Streaming inference must score only `is_closed = true` rows (batch ML reads enforce this in `loader.py`).
 
-5. **No serving layer.** The PostgreSQL `fact_predictions` table schema exists in `postgres-dw/init.sql` but horizon-specific columns and the inference job that writes to it are not yet implemented. This depends on pipeline changes from the teammate.
+5. **No serving layer.** The PostgreSQL `fact_predictions` table schema exists in `postgres-dw/init.sql`, but the table has no horizon column yet; horizon handling (a `horizon_min` column, or the horizon inside `model_version`) is still to be decided with the teammate, and the inference job that writes to it is not yet implemented.
 
 6. **No Airflow retraining DAG.** Periodic model retraining is not automated. This is a roadmap item dependent on the teammate's DAG infrastructure.
 
@@ -328,15 +335,15 @@ This reads only Parquet prediction files and JSON metadata; it does not reload o
 
 ## 10. Roadmap
 
-The following items are planned or agreed with the teammate:
+The following items are planned or open with the teammate:
 
 | Item | Owner / Dependency |
 |------|--------------------|
 | Full-dataset training run (30 symbols × 1 year) | ML layer — blocked on HDFS ingestion of full history |
-| Closed-candle filter in WebSocket producer | Teammate (agreed) |
-| `fact_predictions` horizon handling in PostgreSQL schema | Teammate (agreed) |
-| `.gitattributes` LF enforcement | Agreed — not yet committed |
-| Inference sink: batch job writing predictions to `fact_predictions` | ML layer, after schema agreement |
+| Closed-candle handling for streaming inference | Pipeline now publishes both provisional and closed candles with an `is_closed` flag (PostgreSQL sink keeps only closed candles; HDFS streaming lake keeps provisional updates). Streaming inference must score only `is_closed = true` rows. |
+| `fact_predictions` horizon handling in PostgreSQL schema | The table has no horizon column yet; horizon handling (a `horizon_min` column, or the horizon inside `model_version`) is still to be decided with the teammate. |
+| `.gitattributes` LF enforcement | Requested; not yet added. |
+| Inference sink: batch job writing predictions to `fact_predictions` | ML layer, once horizon handling is decided |
 | Airflow retraining DAG | ML layer + teammate pipeline |
 | Expanded hyperparameter grids (especially 60m logreg) | ML layer |
 | Deep-learning baseline (e.g. LSTM or Transformer) | Optional — pluggable through the same `prediction_schema_version: "1.0.0"` contract |
