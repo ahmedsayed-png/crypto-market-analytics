@@ -69,14 +69,21 @@ logger = logging.getLogger("crypto_ml_train")
 # Default explicit parameter grids for laptop-friendly time-aware validation
 DEFAULT_PARAM_GRIDS: Dict[str, List[Dict[str, Any]]] = {
     "logreg": [
+        {"regParam": 0.0001, "elasticNetParam": 0.0},
+        {"regParam": 0.001, "elasticNetParam": 0.0},
+        {"regParam": 0.01, "elasticNetParam": 0.0},
         {"regParam": 0.01, "elasticNetParam": 0.1},
         {"regParam": 0.1, "elasticNetParam": 0.5},
     ],
     "rf": [
         {"numTrees": 20, "maxDepth": 5},
+        {"numTrees": 50, "maxDepth": 5},
+        {"numTrees": 50, "maxDepth": 7},
     ],
     "gbt": [
         {"maxIter": 20, "maxDepth": 4, "stepSize": 0.1},
+        {"maxIter": 30, "maxDepth": 3, "stepSize": 0.05},
+        {"maxIter": 30, "maxDepth": 5, "stepSize": 0.05},
     ],
 }
 

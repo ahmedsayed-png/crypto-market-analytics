@@ -463,8 +463,7 @@ def add_features(
         )
     )
 
-    w_9 = w.rowsBetween(-8, 0)
-    macd_signal_expr = F.avg("macd_line").over(w_9)
+    macd_signal_expr = sum(weight * F.lag("macd_line", k).over(w) for k, weight in enumerate(w9))
 
     res = (
         res.withColumn(

@@ -142,11 +142,11 @@ Three Spark MLlib classifiers, each consuming the same 25-feature `StandardScale
 
 | Model | Key Parameters | Tuning Grid (as implemented) |
 |-------|---------------|------------------------------|
-| `LogisticRegression` (`logreg`) | `maxIter=50`, `weightCol` | `{regParam: 0.01, elasticNetParam: 0.1}`, `{regParam: 0.1, elasticNetParam: 0.5}` |
-| `RandomForestClassifier` (`rf`) | `seed=42`, `weightCol` | `{numTrees: 20, maxDepth: 5}` (single point) |
-| `GBTClassifier` (`gbt`) | `seed=42`, `weightCol` | `{maxIter: 20, maxDepth: 4, stepSize: 0.1}` (single point) |
+| `LogisticRegression` (`logreg`) | `maxIter=50`, `weightCol` | `{regParam: 0.0001, elasticNetParam: 0.0}`, `{regParam: 0.001, elasticNetParam: 0.0}`, `{regParam: 0.01, elasticNetParam: 0.0}`, `{regParam: 0.01, elasticNetParam: 0.1}`, `{regParam: 0.1, elasticNetParam: 0.5}` |
+| `RandomForestClassifier` (`rf`) | `seed=42`, `weightCol` | `{numTrees: 20, maxDepth: 5}`, `{numTrees: 50, maxDepth: 5}`, `{numTrees: 50, maxDepth: 7}` |
+| `GBTClassifier` (`gbt`) | `seed=42`, `weightCol` | `{maxIter: 20, maxDepth: 4, stepSize: 0.1}`, `{maxIter: 30, maxDepth: 3, stepSize: 0.05}`, `{maxIter: 30, maxDepth: 5, stepSize: 0.05}` |
 
-The grids are deliberately small for laptop-feasible run times. RF and GBT each have a single grid point, so validation selects the one fitted model. Logistic regression compares two regularisation settings; the best by validation AUC is kept.
+The grids remain compact for laptop-feasible run times (and `--quick` restricts each model to its first grid point). Logistic regression includes lower-regularisation pure-L2 settings to avoid coefficient collapse on weaker horizons such as 60m; the best configuration by validation AUC is kept. (Note: the sample report in §6 was generated prior to this grid expansion.)
 
 ---
 

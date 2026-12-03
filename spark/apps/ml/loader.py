@@ -38,7 +38,11 @@ REQUIRED_KLINE_COLUMNS: Tuple[str, ...] = (
 )
 
 
-def clean_klines(df: DataFrame, source_desc: str = "<DataFrame>") -> DataFrame:
+def clean_klines(
+    df: DataFrame,
+    source_desc: str = "<DataFrame>",
+    log_stats: bool = True,
+) -> DataFrame:
     """
     Validate, filter, and deduplicate a raw klines DataFrame for ML consumption.
 
@@ -52,6 +56,9 @@ def clean_klines(df: DataFrame, source_desc: str = "<DataFrame>") -> DataFrame:
     Args:
         df: Raw PySpark DataFrame of klines.
         source_desc: Human-readable path or description for log/error messages.
+        log_stats: If True (default), computes and logs row counts dropped at each
+            stage using a single pre-dedup aggregation pass. Set False for lazy
+            execution with zero eager Spark actions.
 
     Returns:
         Cleaned PySpark DataFrame ready for feature engineering and labeling.
@@ -66,31 +73,53 @@ def clean_klines(df: DataFrame, source_desc: str = "<DataFrame>") -> DataFrame:
             f"Required columns: {list(REQUIRED_KLINE_COLUMNS)}; found: {sorted(df.columns)}"
         )
 
+    has_interval = "interval" in df.columns
+    has_is_closed = "is_closed" in df.columns
+
+    before_dedup = 0
+    if log_stats:
+        interval_ok = (F.col("interval") == F.lit("1m")) if has_interval else F.lit(True)
+        closed_ok = (F.col("is_closed") == F.lit(True)) if has_is_closed else F.lit(True)
+
+        agg_exprs = [F.count(F.lit(1)).alias("total_rows")]
+        if has_interval:
+            agg_exprs.append(F.sum(F.when(interval_ok, 1).otherwise(0)).alias("after_interval"))
+        if has_is_closed:
+            agg_exprs.append(F.sum(F.when(interval_ok & closed_ok, 1).otherwise(0)).alias("after_closed"))
+
+        stats_row = df.agg(*agg_exprs).collect()[0]
+        total_rows = int(stats_row["total_rows"] or 0)
+        current_count = total_rows
+
+        if has_interval:
+            after_interval = int(stats_row["after_interval"] or 0)
+            dropped_interval = current_count - after_interval
+            logger.info(
+                "Filtered interval == '1m' on %s: kept %d rows, dropped %d non-1m rows.",
+                source_desc,
+                after_interval,
+                dropped_interval,
+            )
+            current_count = after_interval
+
+        if has_is_closed:
+            after_closed = int(stats_row["after_closed"] or 0)
+            dropped_closed = current_count - after_closed
+            logger.info(
+                "Filtered is_closed == true on %s: kept %d rows, dropped %d provisional/null rows.",
+                source_desc,
+                after_closed,
+                dropped_closed,
+            )
+            current_count = after_closed
+
+        before_dedup = current_count
+
     cleaned = df
-
-    if "interval" in cleaned.columns:
-        before_interval = cleaned.count()
+    if has_interval:
         cleaned = cleaned.filter(F.col("interval") == F.lit("1m"))
-        after_interval = cleaned.count()
-        dropped_interval = before_interval - after_interval
-        logger.info(
-            "Filtered interval == '1m' on %s: kept %d rows, dropped %d non-1m rows.",
-            source_desc,
-            after_interval,
-            dropped_interval,
-        )
-
-    if "is_closed" in cleaned.columns:
-        before_closed = cleaned.count()
+    if has_is_closed:
         cleaned = cleaned.filter(F.col("is_closed") == F.lit(True))
-        after_closed = cleaned.count()
-        dropped_closed = before_closed - after_closed
-        logger.info(
-            "Filtered is_closed == true on %s: kept %d rows, dropped %d provisional/null rows.",
-            source_desc,
-            after_closed,
-            dropped_closed,
-        )
 
     order_cols = []
     if "event_time" in cleaned.columns:
@@ -98,7 +127,6 @@ def clean_klines(df: DataFrame, source_desc: str = "<DataFrame>") -> DataFrame:
     if "processed_at" in cleaned.columns:
         order_cols.append(F.col("processed_at").desc_nulls_last())
 
-    before_dedup = cleaned.count()
     if order_cols:
         dedup_window = Window.partitionBy("symbol", "open_time").orderBy(*order_cols)
         cleaned = (
@@ -108,26 +136,29 @@ def clean_klines(df: DataFrame, source_desc: str = "<DataFrame>") -> DataFrame:
         )
     else:
         cleaned = cleaned.dropDuplicates(["symbol", "open_time"])
-    after_dedup = cleaned.count()
-    dropped_dedup = before_dedup - after_dedup
-    if dropped_dedup > 0:
-        logger.info(
-            "Deduplicated (symbol, open_time) on %s: kept %d rows, dropped %d duplicate rows.",
-            source_desc,
-            after_dedup,
-            dropped_dedup,
-        )
+
+    if log_stats:
+        after_dedup = cleaned.count()
+        dropped_dedup = before_dedup - after_dedup
+        if dropped_dedup > 0:
+            logger.info(
+                "Deduplicated (symbol, open_time) on %s: kept %d rows, dropped %d duplicate rows.",
+                source_desc,
+                after_dedup,
+                dropped_dedup,
+            )
 
     return cleaned
 
 
-def load_klines(spark: SparkSession, path: str) -> DataFrame:
+def load_klines(spark: SparkSession, path: str, log_stats: bool = True) -> DataFrame:
     """
     Read a klines Parquet dataset and apply unified ML schema hardening rules.
 
     Args:
         spark: Active SparkSession.
         path: Local or HDFS path to the klines Parquet dataset.
+        log_stats: If True (default), logs filter/deduplication counts.
 
     Returns:
         Cleaned PySpark DataFrame containing unique closed 1m klines.
@@ -137,4 +168,4 @@ def load_klines(spark: SparkSession, path: str) -> DataFrame:
     """
     logger.info("Reading klines Parquet from: %s", path)
     raw_df = spark.read.parquet(path)
-    return clean_klines(raw_df, source_desc=path)
+    return clean_klines(raw_df, source_desc=path, log_stats=log_stats)

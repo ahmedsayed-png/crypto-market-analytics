@@ -201,6 +201,40 @@ def test_feature_exact_values(spark: SparkSession) -> None:
     assert math.isclose(feat_rows[19]["parkinson_vol_20"], expected_parkinson, rel_tol=1e-6)
 
 
+def test_macd_signal_uses_ema_weights(spark: SparkSession) -> None:
+    """
+    Verify macd_signal uses the 9-period normalized EMA weights (get_ema_weights(9))
+    rather than an unweighted simple moving average, and macd_hist = macd_line - macd_signal.
+    """
+    start_t = 1_700_000_000_000
+    rows = []
+    # Non-linear price series so EMA weights produce a distinct result from SMA
+    for i in range(40):
+        t = start_t + i * 60_000
+        p = 100.0 + (0.05 * i * i) + 3.0 * math.sin(i / 3.0)
+        rows.append((t, "BTCUSDT", p, p + 0.5, p - 0.5, p, 100.0, 50, 50.0))
+
+    df = spark.createDataFrame(rows, schema=KLINE_SCHEMA)
+    feat_rows = add_features(df).sort("open_time").collect()
+
+    # Rows 0..32 must have NULL macd_signal; row 33 (34th row) is first valid macd_signal
+    assert feat_rows[32]["macd_signal"] is None
+    assert feat_rows[33]["macd_signal"] is not None
+
+    w9 = get_ema_weights(9)
+    idx = 36
+    macd_window = [feat_rows[idx - k]["macd_line"] for k in range(9)]
+    expected_ema_signal = sum(w * v for w, v in zip(w9, macd_window))
+    unweighted_sma_signal = sum(macd_window) / 9.0
+
+    actual_signal = feat_rows[idx]["macd_signal"]
+    actual_hist = feat_rows[idx]["macd_hist"]
+
+    assert math.isclose(actual_signal, expected_ema_signal, rel_tol=1e-9, abs_tol=1e-12)
+    assert not math.isclose(actual_signal, unweighted_sma_signal, rel_tol=1e-4)
+    assert math.isclose(actual_hist, feat_rows[idx]["macd_line"] - actual_signal, rel_tol=1e-9, abs_tol=1e-12)
+
+
 # ==============================================================================
 # 3. Gap Safety
 # ==============================================================================
