@@ -31,8 +31,17 @@ from schema import (
     COMPATIBILITY_FIELDS,
     generate_kline_key,
     normalise_rest_kline,
+    normalise_rest_order_book,
+    normalise_rest_ticker,
+    normalise_rest_trade,
+    normalise_ws_agg_trade,
     normalise_ws_kline,
+    normalise_ws_order_book,
+    normalise_ws_ticker,
     validate_kline_dict,
+    validate_order_book_dict,
+    validate_ticker_dict,
+    validate_trade_dict,
 )
 from config import CONFIG
 from kafka_client import CryptoKafkaProducer
@@ -290,6 +299,106 @@ class TestTopicConfiguration(unittest.TestCase):
         cfg = CONFIG.kafka
         self.assertEqual(cfg.topic_historical_klines, "crypto_klines_historical")
         self.assertEqual(cfg.topic_streaming_klines, "crypto_klines_streaming")
+
+
+class TestAllEntitiesCanonicalSchemas(unittest.TestCase):
+    """Verify REST & WS normalization and validation for Trades, Order Book, and Ticker."""
+
+    def test_trades_rest_vs_ws_distinct_trade_types(self):
+        rest_raw = {"id": 100, "price": "50000.0", "qty": "0.5", "quoteQty": "25000.0", "time": 1700000000000, "isBuyerMaker": True}
+        ws_raw = {"s": "BTCUSDT", "a": 100, "p": "50000.0", "q": "0.5", "f": 98, "l": 100, "T": 1700000000000, "m": False}
+
+        rest_norm = normalise_rest_trade(rest_raw, "BTCUSDT")
+        ws_norm = normalise_ws_agg_trade(ws_raw)
+
+        self.assertEqual(rest_norm["trade_type"], "raw")
+        self.assertEqual(rest_norm["raw_trade_id"], 100)
+        self.assertIsNone(rest_norm["aggregate_trade_id"])
+
+        self.assertEqual(ws_norm["trade_type"], "agg")
+        self.assertEqual(ws_norm["aggregate_trade_id"], 100)
+        self.assertIsNone(ws_norm["raw_trade_id"])
+
+        # Same numeric ID 100 must have distinct composite keys
+        rest_pk = (rest_norm["symbol"], rest_norm["trade_type"], rest_norm["trade_id"])
+        ws_pk = (ws_norm["symbol"], ws_norm["trade_type"], ws_norm["trade_id"])
+        self.assertNotEqual(rest_pk, ws_pk)
+
+        self.assertTrue(validate_trade_dict(rest_norm)[0])
+        self.assertTrue(validate_trade_dict(ws_norm)[0])
+
+    def test_order_book_rest_and_ws_normalization(self):
+        raw_depth = {"lastUpdateId": 12345, "bids": [["50000.0", "1.2"]], "asks": [["50001.0", "0.8"]]}
+        rest_ob = normalise_rest_order_book(raw_depth, "BTCUSDT")
+        ws_ob = normalise_ws_order_book(raw_depth, "BTCUSDT")
+        self.assertEqual(rest_ob["source"], "historical")
+        self.assertEqual(ws_ob["source"], "realtime")
+        self.assertTrue(validate_order_book_dict(rest_ob)[0])
+        self.assertTrue(validate_order_book_dict(ws_ob)[0])
+
+    def test_ticker_rest_and_ws_normalization(self):
+        rest_raw = {
+            "priceChange": "100.0", "priceChangePercent": "0.2", "weightedAvgPrice": "50050.0",
+            "openPrice": "50000.0", "highPrice": "50200.0", "lowPrice": "49900.0",
+            "lastPrice": "50100.0", "volume": "1000.0", "quoteVolume": "50050000.0",
+            "openTime": 1700000000000, "closeTime": 1700086400000, "count": 5000,
+        }
+        ws_raw = {
+            "s": "BTCUSDT", "p": "100.0", "P": "0.2", "w": "50050.0",
+            "o": "50000.0", "h": "50200.0", "l": "49900.0",
+            "c": "50100.0", "v": "1000.0", "q": "50050000.0",
+            "O": 1700000000000, "C": 1700086400000, "n": 5000,
+        }
+        rest_t = normalise_rest_ticker(rest_raw, "BTCUSDT")
+        ws_t = normalise_ws_ticker(ws_raw)
+        self.assertEqual(rest_t["source"], "historical")
+        self.assertEqual(ws_t["source"], "realtime")
+        self.assertTrue(validate_ticker_dict(rest_t)[0])
+        self.assertTrue(validate_ticker_dict(ws_t)[0])
+
+
+try:
+    import kafka as _kafka_pkg
+    HAS_KAFKA_PYTHON = hasattr(_kafka_pkg, "KafkaProducer")
+except ImportError:
+    HAS_KAFKA_PYTHON = False
+
+
+class TestSmokeTestIsolation(unittest.TestCase):
+    """Verify smoke-test publishing blocks production topics by default."""
+
+    def setUp(self):
+        if not HAS_KAFKA_PYTHON:
+            self.skipTest("kafka-python is not installed in current Python environment")
+
+    def test_production_topics_blocked_by_default(self):
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "kafka")))
+        from tools import publish_test_message, PRODUCTION_TOPICS, DEFAULT_TEST_TOPIC
+
+        self.assertEqual(DEFAULT_TEST_TOPIC, "team_test")
+        for prod_topic in ("crypto_klines_historical", "crypto_klines_streaming"):
+            self.assertIn(prod_topic, PRODUCTION_TOPICS)
+            with self.assertRaises(ValueError):
+                publish_test_message("localhost:9092", topic=prod_topic)
+
+    def test_test_topic_publishing_uses_aligned_timestamp(self):
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "kafka")))
+        from unittest.mock import MagicMock, patch
+        import tools
+
+        mock_meta = MagicMock(topic="team_test", partition=0, offset=1, timestamp=1700000040000)
+        mock_future = MagicMock()
+        mock_future.get.return_value = mock_meta
+        mock_producer = MagicMock()
+        mock_producer.send.return_value = mock_future
+
+        with patch.object(tools, "KafkaProducer", return_value=mock_producer):
+            msg = tools.publish_test_message("localhost:9092")
+
+        self.assertEqual(msg["open_time"] % 60000, 0)
+        self.assertTrue(msg["is_synthetic_test"])
+        mock_producer.send.assert_called_once()
+        self.assertEqual(mock_producer.send.call_args[0][0], "team_test")
 
 
 if __name__ == "__main__":

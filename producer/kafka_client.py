@@ -43,6 +43,9 @@ class CryptoKafkaProducer:
         if KafkaProducer is None:
             raise RuntimeError("kafka-python is not installed in the current Python environment")
         cfg = CONFIG.kafka
+        # Note: kafka-python 2.0.2 does not support `enable_idempotence`.
+        # Delivery reliability relies on acks="all", bounded retries, deterministic
+        # <SYMBOL>_<INTERVAL>_<OPEN_TIME> keys, and downstream Spark/PostgreSQL deduplication.
         self._producer = KafkaProducer(
             bootstrap_servers=cfg.bootstrap_servers,
             acks=cfg.acks,
@@ -108,10 +111,14 @@ class CryptoKafkaProducer:
 
     def close(self, timeout: Optional[float] = None) -> None:
         """Gracefully flush and close the underlying Kafka producer."""
+        global _producer_instance
         try:
             self._producer.flush(timeout=timeout)
         finally:
             self._producer.close(timeout=timeout)
+            with _lock:
+                if _producer_instance is self:
+                    _producer_instance = None
             logger.info("CryptoKafkaProducer cleanly closed. Total sent: %d, errors: %d", self.sent_count, self.error_count)
 
     # ------------------------------------------------------------------

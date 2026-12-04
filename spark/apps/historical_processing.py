@@ -18,22 +18,39 @@ Responsibilities:
 """
 
 import argparse
+from datetime import datetime, timezone
 import json
 import logging
 import os
+import socket
 import sys
-from typing import Dict, Any, Optional, Tuple
+import time
+from typing import Dict, Any, List, Optional, Tuple
+import uuid
 
+from pyspark import StorageLevel
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
-from pyspark.sql.types import (
-    BooleanType,
-    DoubleType,
-    LongType,
-    StringType,
-    StructField,
-    StructType,
-    TimestampType,
+from pyspark.sql.types import TimestampType
+
+from batch_manifest import (
+    STATUS_COMPLETE,
+    STATUS_FAILED,
+    STATUS_HDFS_COMMITTED,
+    STATUS_POSTGRES_COMMITTED,
+    STATUS_RECOVERY_REQUIRED,
+    create_batch_entry,
+    find_incomplete_batch,
+    load_manifest_hdfs,
+    save_manifest_hdfs,
+    upsert_batch_entry,
+    utc_now_iso,
+)
+from spark_schemas import (
+    CANONICAL_KLINE_SPARK_SCHEMA,
+    KLINE_PARQUET_COLUMNS,
+    get_kline_rejection_reason_expr,
+    get_kline_validity_expr,
 )
 
 # Configure logging
@@ -43,30 +60,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("spark_historical_processing")
 
-# Canonical Unified Kline schema + lineage metadata
-CANONICAL_KLINE_SPARK_SCHEMA = StructType([
-    StructField("symbol", StringType(), True),
-    StructField("interval", StringType(), True),
-    StructField("open_time", LongType(), True),
-    StructField("close_time", LongType(), True),
-    StructField("open", DoubleType(), True),
-    StructField("high", DoubleType(), True),
-    StructField("low", DoubleType(), True),
-    StructField("close", DoubleType(), True),
-    StructField("volume", DoubleType(), True),
-    StructField("quote_volume", DoubleType(), True),
-    StructField("quote_asset_volume", DoubleType(), True),
-    StructField("number_of_trades", LongType(), True),
-    StructField("taker_buy_volume", DoubleType(), True),
-    StructField("taker_buy_base_volume", DoubleType(), True),
-    StructField("taker_buy_quote_volume", DoubleType(), True),
-    StructField("is_closed", BooleanType(), True),
-    StructField("event_time", LongType(), True),
-    StructField("source", StringType(), True),
-    StructField("data_source", StringType(), True),
-    StructField("ingested_at", StringType(), True),
-])
-
 
 def build_spark_session(app_name: str, master: Optional[str] = None) -> SparkSession:
     """Instantiate and configure the PySpark SparkSession."""
@@ -74,12 +67,15 @@ def build_spark_session(app_name: str, master: Optional[str] = None) -> SparkSes
     if master:
         builder = builder.master(master)
 
-    # Optimization and HDFS settings
+    # Optimization, GC/Network stability, and HDFS settings
     builder = (
         builder
         .config("spark.sql.parquet.compression.codec", "snappy")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.adaptive.enabled", "true")
+        .config("spark.sql.shuffle.partitions", os.environ.get("SPARK_SHUFFLE_PARTITIONS", "16"))
+        .config("spark.network.timeout", "300s")
+        .config("spark.executor.heartbeatInterval", "30s")
     )
     return builder.getOrCreate()
 
@@ -138,35 +134,68 @@ def query_kafka_partition_offsets(
         consumer.close()
 
 
+def _parse_and_validate_offsets(raw_str: str, topic: str) -> Dict[str, int]:
+    """Parse offset checkpoint JSON and validate partition -> non-negative int structure."""
+    parsed = json.loads(raw_str)
+    if not isinstance(parsed, dict):
+        raise ValueError("Offset checkpoint must be a JSON object")
+    offsets = parsed.get(topic, parsed) if topic in parsed else parsed
+    if not isinstance(offsets, dict) or not offsets:
+        raise ValueError(f"Offset checkpoint missing partition map for topic '{topic}'")
+    validated: Dict[str, int] = {}
+    for k, v in offsets.items():
+        if not str(k).isdigit():
+            raise ValueError(f"Invalid partition key in offset checkpoint: {k!r}")
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ValueError(f"Invalid offset value for partition {k}: {v!r}")
+        validated[str(k)] = int(v)
+    return validated
+
+
 def load_offset_state(
     spark: SparkSession,
     hdfs_namenode: str,
     state_path: str,
     topic: str,
 ) -> Optional[Dict[str, int]]:
-    """Load previously persisted offset state from HDFS if present."""
-    try:
-        hdfs_uri = spark._jvm.java.net.URI(hdfs_namenode)
-        fs = spark._jvm.org.apache.hadoop.fs.FileSystem.get(hdfs_uri, spark._jsc.hadoopConfiguration())
-        target_path = spark._jvm.org.apache.hadoop.fs.Path(state_path)
-        if not fs.exists(target_path):
-            return None
+    """
+    Load previously persisted offset state from HDFS if present.
+    - Returns None ONLY when no checkpoint (or backup) exists yet.
+    - Fails closed (raises RuntimeError) if an existing checkpoint is corrupt or unreadable.
+    """
+    hdfs_uri = spark._jvm.java.net.URI(hdfs_namenode)
+    fs = spark._jvm.org.apache.hadoop.fs.FileSystem.get(hdfs_uri, spark._jsc.hadoopConfiguration())
+    target_path = spark._jvm.org.apache.hadoop.fs.Path(state_path)
+    bak_path = spark._jvm.org.apache.hadoop.fs.Path(f"{state_path}.bak")
 
-        in_stream = fs.open(target_path)
-        reader = spark._jvm.java.io.BufferedReader(spark._jvm.java.io.InputStreamReader(in_stream))
+    read_path = None
+    if fs.exists(target_path):
+        read_path = target_path
+    elif fs.exists(bak_path):
+        logger.warning("Primary offset checkpoint missing at %s; recovering from backup %s", state_path, bak_path)
+        read_path = bak_path
+    else:
+        return None
+
+    in_stream = None
+    try:
+        in_stream = fs.open(read_path)
+        reader = spark._jvm.java.io.BufferedReader(spark._jvm.java.io.InputStreamReader(in_stream, "UTF-8"))
         content = []
         line = reader.readLine()
         while line is not None:
             content.append(str(line))
             line = reader.readLine()
-        in_stream.close()
         full_str = "\n".join(content)
-        parsed = json.loads(full_str)
-        offsets = parsed.get(topic, parsed)
-        return {str(k): int(v) for k, v in offsets.items()}
+        return _parse_and_validate_offsets(full_str, topic)
     except Exception as exc:
-        logger.warning("Could not read offset state checkpoint from HDFS (%s): %s", state_path, exc)
-        return None
+        raise RuntimeError(f"Corrupt or unreadable offset state checkpoint at '{read_path}': {exc}") from exc
+    finally:
+        if in_stream is not None:
+            try:
+                in_stream.close()
+            except Exception:
+                pass
 
 
 def save_offset_state(
@@ -174,22 +203,173 @@ def save_offset_state(
     hdfs_namenode: str,
     state_path: str,
     end_offsets_json: str,
+    topic: Optional[str] = None,
 ) -> None:
-    """Save the last committed batch ending offsets to HDFS for auto-resumption."""
+    """
+    Persist the last committed batch ending offsets to HDFS safely via .tmp + .bak swap.
+    Raises RuntimeError if persistence fails (never silently ignores errors).
+    """
+    parsed = json.loads(end_offsets_json)
+    if topic:
+        _parse_and_validate_offsets(end_offsets_json, topic)
+    elif not isinstance(parsed, dict) or not parsed:
+        raise ValueError("end_offsets_json must be a non-empty JSON object")
+
+    hdfs_uri = spark._jvm.java.net.URI(hdfs_namenode)
+    fs = spark._jvm.org.apache.hadoop.fs.FileSystem.get(hdfs_uri, spark._jsc.hadoopConfiguration())
+    target_path = spark._jvm.org.apache.hadoop.fs.Path(state_path)
+    temp_path = spark._jvm.org.apache.hadoop.fs.Path(f"{state_path}.tmp")
+    bak_path = spark._jvm.org.apache.hadoop.fs.Path(f"{state_path}.bak")
+    parent_path = target_path.getParent()
+    if parent_path is not None and not fs.exists(parent_path):
+        fs.mkdirs(parent_path)
+
+    out_stream = fs.create(temp_path, True)
+    try:
+        out_stream.write(bytearray(end_offsets_json.encode("utf-8")))
+    finally:
+        out_stream.close()
+
+    moved_to_bak = False
+    try:
+        if fs.exists(bak_path):
+            fs.delete(bak_path, False)
+        if fs.exists(target_path):
+            if not fs.rename(target_path, bak_path):
+                raise RuntimeError(f"Failed to move existing offset checkpoint '{target_path}' to '{bak_path}'")
+            moved_to_bak = True
+
+        if not fs.rename(temp_path, target_path):
+            raise RuntimeError(f"Failed to rename '{temp_path}' to '{target_path}'")
+
+        if moved_to_bak and fs.exists(bak_path):
+            fs.delete(bak_path, False)
+        logger.info("Successfully persisted offset state checkpoint to HDFS: %s", state_path)
+    except Exception as exc:
+        if moved_to_bak and not fs.exists(target_path) and fs.exists(bak_path):
+            try:
+                fs.rename(bak_path, target_path)
+            except Exception:
+                pass
+        raise RuntimeError(f"Failed to persist offset state checkpoint to HDFS ({state_path}): {exc}") from exc
+
+
+def acquire_hdfs_lock(
+    spark: SparkSession,
+    hdfs_namenode: str,
+    lock_path: str,
+    owner_id: str,
+    ttl_seconds: int = 7200,
+) -> None:
+    """
+    Acquire a cross-process HDFS lock file using atomic create(overwrite=False).
+    Recovers stale locks whose age exceeds ttl_seconds; fails closed if actively held.
+    """
+    hdfs_uri = spark._jvm.java.net.URI(hdfs_namenode)
+    fs = spark._jvm.org.apache.hadoop.fs.FileSystem.get(hdfs_uri, spark._jsc.hadoopConfiguration())
+    target = spark._jvm.org.apache.hadoop.fs.Path(lock_path)
+    parent = target.getParent()
+    if parent is not None and not fs.exists(parent):
+        fs.mkdirs(parent)
+
+    payload = json.dumps({
+        "owner_id": owner_id,
+        "pid": os.getpid(),
+        "hostname": socket.gethostname(),
+        "acquired_at": time.time(),
+        "acquired_at_iso": utc_now_iso(),
+        "ttl_seconds": ttl_seconds,
+    }).encode("utf-8")
+
+    for attempt in range(2):
+        try:
+            out_stream = fs.create(target, False)
+            try:
+                out_stream.write(bytearray(payload))
+            finally:
+                out_stream.close()
+            logger.info("Acquired HDFS batch lock: %s (owner=%s)", lock_path, owner_id)
+            return
+        except Exception as create_exc:
+            if not fs.exists(target):
+                raise RuntimeError(f"Unable to create HDFS lock '{lock_path}': {create_exc}") from create_exc
+
+            # Inspect existing lock to determine if it is active or stale
+            existing_info = None
+            in_stream = None
+            try:
+                in_stream = fs.open(target)
+                reader = spark._jvm.java.io.BufferedReader(spark._jvm.java.io.InputStreamReader(in_stream, "UTF-8"))
+                lines = []
+                line = reader.readLine()
+                while line is not None:
+                    lines.append(str(line))
+                    line = reader.readLine()
+                existing_info = json.loads("\n".join(lines))
+            except Exception:
+                existing_info = None
+            finally:
+                if in_stream is not None:
+                    try:
+                        in_stream.close()
+                    except Exception:
+                        pass
+
+            now_ts = time.time()
+            is_stale = False
+            if isinstance(existing_info, dict) and "acquired_at" in existing_info:
+                age = now_ts - float(existing_info["acquired_at"])
+                lock_ttl = int(existing_info.get("ttl_seconds", ttl_seconds))
+                if age > lock_ttl:
+                    is_stale = True
+            else:
+                # Corrupt/empty lock: check HDFS file mtime
+                try:
+                    mtime_s = fs.getFileStatus(target).getModificationTime() / 1000.0
+                    if (now_ts - mtime_s) > ttl_seconds:
+                        is_stale = True
+                except Exception:
+                    pass
+
+            if is_stale and attempt == 0:
+                logger.warning("Reclaiming stale HDFS lock '%s': %s", lock_path, existing_info)
+                fs.delete(target, False)
+                continue
+
+            raise RuntimeError(
+                f"Concurrent historical batch job detected: HDFS lock '{lock_path}' is already held by {existing_info}"
+            ) from create_exc
+
+
+def release_hdfs_lock(
+    spark: SparkSession,
+    hdfs_namenode: str,
+    lock_path: str,
+    owner_id: str,
+) -> None:
+    """Release the HDFS lock only if it is still owned by this process."""
     try:
         hdfs_uri = spark._jvm.java.net.URI(hdfs_namenode)
         fs = spark._jvm.org.apache.hadoop.fs.FileSystem.get(hdfs_uri, spark._jsc.hadoopConfiguration())
-        target_path = spark._jvm.org.apache.hadoop.fs.Path(state_path)
-        parent_path = target_path.getParent()
-        if not fs.exists(parent_path):
-            fs.mkdirs(parent_path)
-
-        out_stream = fs.create(target_path, True)  # True = overwrite
-        out_stream.write(bytearray(end_offsets_json.encode("utf-8")))
-        out_stream.close()
-        logger.info("Successfully persisted offset state checkpoint to HDFS: %s", state_path)
+        target = spark._jvm.org.apache.hadoop.fs.Path(lock_path)
+        if not fs.exists(target):
+            return
+        in_stream = fs.open(target)
+        try:
+            reader = spark._jvm.java.io.BufferedReader(spark._jvm.java.io.InputStreamReader(in_stream, "UTF-8"))
+            lines = []
+            line = reader.readLine()
+            while line is not None:
+                lines.append(str(line))
+                line = reader.readLine()
+            info = json.loads("\n".join(lines))
+        finally:
+            in_stream.close()
+        if isinstance(info, dict) and info.get("owner_id") == owner_id:
+            fs.delete(target, False)
+            logger.info("Released HDFS batch lock: %s (owner=%s)", lock_path, owner_id)
     except Exception as exc:
-        logger.warning("Could not persist offset state checkpoint to HDFS (%s): %s", state_path, exc)
+        logger.warning("Failed to release HDFS lock '%s': %s", lock_path, exc)
 
 
 def determine_batch_offsets(
@@ -277,7 +457,7 @@ def determine_batch_offsets(
 
 
 def run_batch_job(args: argparse.Namespace) -> Dict[str, Any]:
-    """Execute the end-to-end historical batch processing job."""
+    """Execute the end-to-end historical batch processing job with manifest recovery."""
     logger.info("Initializing Spark session: app_name=%s, master=%s", args.app_name, args.spark_master)
     spark = build_spark_session(args.app_name, args.spark_master)
     spark.sparkContext.setLogLevel("WARN")
@@ -292,28 +472,84 @@ def run_batch_job(args: argparse.Namespace) -> Dict[str, Any]:
         "postgres_records_written": 0,
     }
 
+    df_parsed = None
+    df_unique = None
+    manifest = {"batches": []}
+    batch_entry = None
+    lock_owner_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    lock_path = getattr(args, "lock_path", None) or (
+        f"{args.offset_state_path.rstrip('/').rsplit('/', 1)[0]}/_LOCK"
+        if args.offset_state_path
+        else "/data/crypto/checkpoints/historical_batch/_LOCK"
+    )
+    lock_acquired = False
+
     try:
-        # Determine explicit, reproducible batch offset boundaries
-        start_offsets_json, end_offsets_json = determine_batch_offsets(
+        acquire_hdfs_lock(
             spark=spark,
-            bootstrap_servers=args.kafka_bootstrap,
-            topic=args.kafka_topic,
-            starting_offsets_arg=args.starting_offsets,
-            ending_offsets_arg=args.ending_offsets,
-            max_records_per_partition=args.max_records_per_partition,
-            allow_unbounded=args.allow_unbounded,
             hdfs_namenode=args.hdfs_namenode,
-            offset_state_path=args.offset_state_path,
+            lock_path=lock_path,
+            owner_id=lock_owner_id,
+            ttl_seconds=getattr(args, "lock_ttl_seconds", 7200),
         )
+        lock_acquired = True
+
+        # 0. Load recovery manifest and check for any incomplete batch
+        manifest = load_manifest_hdfs(spark, args.hdfs_namenode, args.manifest_path)
+        incomplete = find_incomplete_batch(manifest) if args.starting_offsets == "auto" else None
+
+        if incomplete:
+            batch_entry = incomplete
+            start_offsets_json = json.dumps({args.kafka_topic: batch_entry["partition_offsets_start"]})
+            end_offsets_json = json.dumps({args.kafka_topic: batch_entry["partition_offsets_end"]})
+            batch_entry["processing_status"] = STATUS_RECOVERY_REQUIRED
+            batch_entry["last_error"] = None
+            logger.warning(
+                "Resuming incomplete batch '%s' from manifest (hdfs_status=%s, postgres_status=%s)",
+                batch_entry["batch_id"],
+                batch_entry["hdfs_status"],
+                batch_entry["postgres_status"],
+            )
+        else:
+            start_offsets_json, end_offsets_json = determine_batch_offsets(
+                spark=spark,
+                bootstrap_servers=args.kafka_bootstrap,
+                topic=args.kafka_topic,
+                starting_offsets_arg=args.starting_offsets,
+                ending_offsets_arg=args.ending_offsets,
+                max_records_per_partition=args.max_records_per_partition,
+                allow_unbounded=args.allow_unbounded,
+                hdfs_namenode=args.hdfs_namenode,
+                offset_state_path=args.offset_state_path,
+            )
+            start_map = json.loads(start_offsets_json)[args.kafka_topic]
+            end_map = json.loads(end_offsets_json)[args.kafka_topic]
+            expected_total = sum(max(0, end_map[p] - start_map.get(p, 0)) for p in end_map)
+            if expected_total == 0:
+                logger.info("0 new messages to consume in topic '%s'. Exiting cleanly.", args.kafka_topic)
+                return metrics
+
+            batch_id = f"batch_{datetime.now(tz=timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{len(manifest.get('batches', [])) + 1:04d}"
+            batch_entry = create_batch_entry(
+                batch_id=batch_id,
+                kafka_topic=args.kafka_topic,
+                partition_offsets_start=start_map,
+                partition_offsets_end=end_map,
+                expected_records=expected_total,
+                hdfs_output_path=args.hdfs_output_path,
+            )
+            upsert_batch_entry(manifest, batch_entry)
+            save_manifest_hdfs(spark, args.hdfs_namenode, args.manifest_path, manifest)
 
         logger.info(
-            "Reading Kafka topic '%s' with explicit bounded offsets: starting=%s, ending=%s",
+            "Reading Kafka topic '%s' [%s] with explicit bounded offsets: starting=%s, ending=%s",
             args.kafka_topic,
+            batch_entry["batch_id"],
             start_offsets_json,
             end_offsets_json,
         )
 
-        # 1. Read raw stream from Kafka with explicit JSON offset boundaries
+        # 1. Read raw stream from Kafka ONCE with explicit JSON offset boundaries
         df_kafka = (
             spark.read.format("kafka")
             .option("kafka.bootstrap.servers", args.kafka_bootstrap)
@@ -323,15 +559,7 @@ def run_batch_job(args: argparse.Namespace) -> Dict[str, Any]:
             .load()
         )
 
-        total_read = df_kafka.count()
-        metrics["kafka_records_read"] = total_read
-        logger.info("Total raw messages read from Kafka: %d", total_read)
-
-        if total_read == 0:
-            logger.warning("No messages found in topic '%s' for specified offsets. Exiting.", args.kafka_topic)
-            return metrics
-
-        # 2. Extract string value and parse JSON
+        # 2. Extract string value, parse JSON, and apply unified validation ONCE
         df_parsed = df_kafka.select(
             F.col("key").cast("string").alias("kafka_key"),
             F.col("topic"),
@@ -340,224 +568,282 @@ def run_batch_job(args: argparse.Namespace) -> Dict[str, Any]:
             F.col("timestamp").alias("kafka_timestamp"),
             F.col("value").cast("string").alias("raw_value"),
             F.from_json(F.col("value").cast("string"), CANONICAL_KLINE_SPARK_SCHEMA).alias("kline"),
-        )
+        ).persist(StorageLevel.MEMORY_AND_DISK)
 
-        # 3. Validation Rules
-        is_valid = (
-            F.col("kline.symbol").isNotNull()
-            & (F.length(F.trim(F.col("kline.symbol"))) > 0)
-            & F.col("kline.open_time").isNotNull()
-            & (F.col("kline.open_time") > 0)
-            & F.col("kline.close_time").isNotNull()
-            & (F.col("kline.close_time") >= F.col("kline.open_time"))
-            & F.col("kline.open").isNotNull()
-            & (F.col("kline.open") >= 0)
-            & F.col("kline.high").isNotNull()
-            & (F.col("kline.high") >= F.col("kline.low"))
-            & F.col("kline.low").isNotNull()
-            & (F.col("kline.low") >= 0)
-            & F.col("kline.close").isNotNull()
-            & (F.col("kline.close") >= 0)
-            & F.col("kline.volume").isNotNull()
-            & (F.col("kline.volume") >= 0)
+        is_synthetic_flag = F.coalesce(
+            F.get_json_object(F.col("raw_value"), "$.is_synthetic_test") == F.lit("true"),
+            F.lit(False),
         )
+        is_valid = get_kline_validity_expr("kline") & (~is_synthetic_flag)
+        rejection_reason = F.when(
+            is_synthetic_flag, F.lit("SYNTHETIC_TEST_MESSAGE")
+        ).otherwise(get_kline_rejection_reason_expr("kline"))
 
-        df_valid_raw = df_parsed.filter(is_valid)
+        # Quarantine malformed/unaligned/synthetic records before any sink writes
         df_rejected = df_parsed.filter(~is_valid)
-
-        valid_count = df_valid_raw.count()
-        rejected_count = df_rejected.count()
-        metrics["valid_records"] = valid_count
+        rejected_count = int(df_rejected.count())
         metrics["rejected_records"] = rejected_count
-
-        logger.info("Validation breakdown: %d valid, %d rejected", valid_count, rejected_count)
-
-        # 4. Quarantine Rejected / Malformed Records to HDFS
         if rejected_count > 0:
-            rejected_output = f"{args.hdfs_namenode.rstrip('/')}/{args.hdfs_rejected_path.lstrip('/')}"
-            logger.warning("Quarantining %d malformed records to HDFS: %s", rejected_count, rejected_output)
-            df_rejected_out = df_rejected.select(
-                "kafka_key", "topic", "partition", "offset", "kafka_timestamp", "raw_value"
-            ).withColumn("quarantined_at", F.current_timestamp())
-            df_rejected_out.write.mode("append").format("json").save(rejected_output)
+            rejected_full_path = f"{args.hdfs_namenode.rstrip('/')}/{args.hdfs_rejected_path.lstrip('/')}"
+            logger.warning(
+                "Batch '%s' quarantining %d rejected record(s) to %s",
+                batch_entry["batch_id"],
+                rejected_count,
+                rejected_full_path,
+            )
+            (
+                df_rejected.select(
+                    F.lit(batch_entry["batch_id"]).alias("batch_id"),
+                    F.col("kline.symbol").alias("symbol"),
+                    F.col("kline.open_time").alias("open_time"),
+                    "kafka_key",
+                    "topic",
+                    "partition",
+                    "offset",
+                    "kafka_timestamp",
+                    "raw_value",
+                    rejection_reason.alias("rejection_reason"),
+                    F.current_timestamp().alias("processed_at"),
+                )
+                .write
+                .mode("append")
+                .format("json")
+                .save(rejected_full_path)
+            )
 
-        if valid_count == 0:
-            logger.warning("No valid records remaining after validation. Stopping pipeline.")
+        # 3. Extract Valid Fields and Normalize Types ONCE, then persist deduplicated DataFrame
+        df_valid = (
+            df_parsed.filter(is_valid)
+            .select(
+                F.upper(F.trim(F.col("kline.symbol"))).alias("symbol"),
+                F.coalesce(F.col("kline.interval"), F.lit("1m")).alias("interval"),
+                F.col("kline.open_time"),
+                (F.col("kline.open_time") / 1000.0).cast(TimestampType()).alias("open_time_dt"),
+                F.col("kline.open"),
+                F.col("kline.high"),
+                F.col("kline.low"),
+                F.col("kline.close"),
+                F.col("kline.volume"),
+                F.col("kline.close_time"),
+                (F.col("kline.close_time") / 1000.0).cast(TimestampType()).alias("close_time_dt"),
+                F.coalesce(F.col("kline.quote_volume"), F.col("kline.quote_asset_volume")).alias("quote_volume"),
+                F.coalesce(F.col("kline.quote_asset_volume"), F.col("kline.quote_volume")).alias("quote_asset_volume"),
+                F.col("kline.number_of_trades"),
+                F.coalesce(F.col("kline.taker_buy_volume"), F.col("kline.taker_buy_base_volume")).alias("taker_buy_volume"),
+                F.coalesce(F.col("kline.taker_buy_base_volume"), F.col("kline.taker_buy_volume")).alias("taker_buy_base_volume"),
+                F.col("kline.taker_buy_quote_volume"),
+                F.coalesce(F.col("kline.is_closed"), F.lit(True)).alias("is_closed"),
+                F.coalesce(F.col("kline.event_time"), F.col("kline.close_time")).alias("event_time"),
+                F.coalesce(F.col("kline.source"), F.col("kline.data_source"), F.lit("historical")).alias("source"),
+                F.coalesce(F.col("kline.data_source"), F.col("kline.source"), F.lit("historical")).alias("data_source"),
+                F.current_timestamp().alias("processed_at"),
+            )
+            .withColumn("kline_date", F.to_date(F.col("open_time_dt")))
+        )
+
+        # Persist deduplicated DataFrame in MEMORY_AND_DISK so Kafka is NEVER re-read
+        df_unique = df_valid.dropDuplicates(["symbol", "open_time"]).persist(StorageLevel.MEMORY_AND_DISK)
+
+        # Single materialization pass to get exact unique count, symbol list, and time bounds
+        summary_row = df_unique.agg(
+            F.count(F.lit(1)).alias("unique_cnt"),
+            F.min("open_time_dt").alias("min_t"),
+            F.max("open_time_dt").alias("max_t"),
+            F.collect_set("symbol").alias("symbols"),
+        ).first()
+
+        unique_count = int(summary_row["unique_cnt"] or 0)
+        batch_symbols: List[str] = sorted(list(summary_row["symbols"] or []))
+        metrics["kafka_records_read"] = batch_entry["expected_records"]
+        metrics["valid_records"] = unique_count
+        metrics["unique_records"] = unique_count
+
+        batch_entry["symbols"] = batch_symbols
+        batch_entry["validated_records"] = unique_count
+        logger.info(
+            "Batch '%s' materialized ONCE: %d unique records across symbols=%s",
+            batch_entry["batch_id"],
+            unique_count,
+            batch_symbols,
+        )
+
+        if unique_count == 0:
+            logger.warning("No valid unique records in batch '%s'. Marking COMPLETE.", batch_entry["batch_id"])
+            batch_entry["processing_status"] = STATUS_COMPLETE
+            batch_entry["completed_at"] = utc_now_iso()
+            upsert_batch_entry(manifest, batch_entry)
+            save_manifest_hdfs(spark, args.hdfs_namenode, args.manifest_path, manifest)
             return metrics
 
-        # 5. Extract Valid Fields and Normalize Types
-        df_valid = df_valid_raw.select(
-            F.upper(F.trim(F.col("kline.symbol"))).alias("symbol"),
-            F.coalesce(F.col("kline.interval"), F.lit("1m")).alias("interval"),
-            F.col("kline.open_time"),
-            (F.col("kline.open_time") / 1000.0).cast(TimestampType()).alias("open_time_dt"),
-            F.col("kline.open"),
-            F.col("kline.high"),
-            F.col("kline.low"),
-            F.col("kline.close"),
-            F.col("kline.volume"),
-            F.col("kline.close_time"),
-            (F.col("kline.close_time") / 1000.0).cast(TimestampType()).alias("close_time_dt"),
-            F.coalesce(F.col("kline.quote_volume"), F.col("kline.quote_asset_volume")).alias("quote_volume"),
-            F.coalesce(F.col("kline.quote_asset_volume"), F.col("kline.quote_volume")).alias("quote_asset_volume"),
-            F.col("kline.number_of_trades"),
-            F.coalesce(F.col("kline.taker_buy_volume"), F.col("kline.taker_buy_base_volume")).alias("taker_buy_volume"),
-            F.coalesce(F.col("kline.taker_buy_base_volume"), F.col("kline.taker_buy_volume")).alias("taker_buy_base_volume"),
-            F.col("kline.taker_buy_quote_volume"),
-            F.coalesce(F.col("kline.is_closed"), F.lit(True)).alias("is_closed"),
-            F.coalesce(F.col("kline.event_time"), F.col("kline.close_time")).alias("event_time"),
-            F.coalesce(F.col("kline.source"), F.col("kline.data_source"), F.lit("historical")).alias("data_source"),
-            F.current_timestamp().alias("processed_at"),
-        ).withColumn("kline_date", F.to_date(F.col("open_time_dt")))
-
-        # 6. Deduplicate by primary key (symbol, open_time) within the current batch
-        df_unique = df_valid.dropDuplicates(["symbol", "open_time"])
-        unique_count = df_unique.count()
-        duplicates_dropped = valid_count - unique_count
-
-        metrics["unique_records"] = unique_count
-        metrics["duplicates_dropped"] = duplicates_dropped
-        logger.info("Batch deduplication complete: %d unique records, %d duplicates dropped", unique_count, duplicates_dropped)
-
-        # 7. Write Structured Parquet to HDFS Data Lake (Idempotent Partition Handling)
+        # 4. Write Structured Parquet to HDFS Data Lake (skip if already HDFS_COMMITTED)
         hdfs_full_path = f"{args.hdfs_namenode.rstrip('/')}/{args.hdfs_output_path.lstrip('/')}"
-        logger.info("Evaluating HDFS Parquet data lake at: %s", hdfs_full_path)
+        if batch_entry.get("hdfs_status") == STATUS_HDFS_COMMITTED:
+            logger.info("Batch '%s' HDFS already committed (%d records). Skipping HDFS write.",
+                        batch_entry["batch_id"], batch_entry.get("hdfs_committed_records", 0))
+            metrics["hdfs_records_written"] = batch_entry.get("hdfs_committed_records", 0)
+        else:
+            logger.info("Evaluating HDFS Parquet data lake at: %s (scoped to %s)", hdfs_full_path, batch_symbols)
+            df_hdfs_to_write = df_unique
+            try:
+                hdfs_uri = spark._jvm.java.net.URI(args.hdfs_namenode)
+                fs = spark._jvm.org.apache.hadoop.fs.FileSystem.get(hdfs_uri, spark._jsc.hadoopConfiguration())
 
-        # Check whether target HDFS path already contains existing Parquet data to prevent file duplication
-        df_hdfs_to_write = df_unique
-        try:
-            hdfs_uri = spark._jvm.java.net.URI(args.hdfs_namenode)
-            fs = spark._jvm.org.apache.hadoop.fs.FileSystem.get(hdfs_uri, spark._jsc.hadoopConfiguration())
-            output_hdfs_path = spark._jvm.org.apache.hadoop.fs.Path(args.hdfs_output_path)
+                # Scope existing-key read strictly to the symbols in THIS batch (avoids scanning whole lake)
+                symbol_paths = []
+                for sym in batch_symbols:
+                    sym_path_str = f"{args.hdfs_output_path.rstrip('/')}/symbol={sym}"
+                    if fs.exists(spark._jvm.org.apache.hadoop.fs.Path(sym_path_str)):
+                        symbol_paths.append(f"{hdfs_full_path}/symbol={sym}")
 
-            if fs.exists(output_hdfs_path):
-                try:
+                if symbol_paths:
                     df_existing_hdfs = (
                         spark.read.format("parquet")
-                        .load(hdfs_full_path)
+                        .option("basePath", hdfs_full_path)
+                        .load(symbol_paths)
                         .select("symbol", "open_time")
                         .dropDuplicates(["symbol", "open_time"])
                     )
-                    # Filter out records already stored in HDFS Parquet data lake
                     df_hdfs_to_write = df_unique.join(
                         df_existing_hdfs,
                         on=["symbol", "open_time"],
                         how="left_anti",
                     )
-                except Exception as read_err:
-                    logger.info(
-                        "HDFS output directory exists but contains no readable Parquet dataset (%s). Treating as initial write.",
-                        read_err,
-                    )
-                    df_hdfs_to_write = df_unique
-        except Exception as fs_err:
-            logger.error("HDFS filesystem inspection error for '%s': %s", hdfs_full_path, fs_err)
-            raise RuntimeError(f"Aborting job: unable to inspect HDFS path '{hdfs_full_path}': {fs_err}") from fs_err
+            except Exception as fs_err:
+                batch_entry["last_error"] = str(fs_err)
+                batch_entry["processing_status"] = STATUS_FAILED
+                upsert_batch_entry(manifest, batch_entry)
+                save_manifest_hdfs(spark, args.hdfs_namenode, args.manifest_path, manifest)
+                raise RuntimeError(f"Aborting job: unable to inspect HDFS path '{hdfs_full_path}': {fs_err}") from fs_err
 
-        hdfs_records_to_write = df_hdfs_to_write.count()
-        logger.info(
-            "Identified %d net-new records to write to HDFS Parquet (%d already exist in lake)",
-            hdfs_records_to_write,
-            unique_count - hdfs_records_to_write,
-        )
-
-        if hdfs_records_to_write > 0:
+            # Write net-new records partitioned by (symbol, kline_date)
             (
-                df_hdfs_to_write.write
+                df_hdfs_to_write
+                .repartition(F.col("symbol"), F.col("kline_date"))
+                .write
                 .mode("append")
                 .format("parquet")
                 .partitionBy("symbol", "kline_date")
                 .save(hdfs_full_path)
             )
-            metrics["hdfs_records_written"] = hdfs_records_to_write
-            logger.info("Successfully appended %d net-new records to HDFS Parquet lake.", hdfs_records_to_write)
-        else:
-            metrics["hdfs_records_written"] = 0
-            logger.info("All records already exist in HDFS data lake. 0 new files written (idempotent run).")
+            batch_entry["hdfs_status"] = STATUS_HDFS_COMMITTED
+            batch_entry["hdfs_committed_records"] = unique_count
+            metrics["hdfs_records_written"] = unique_count
+            upsert_batch_entry(manifest, batch_entry)
+            save_manifest_hdfs(spark, args.hdfs_namenode, args.manifest_path, manifest)
+            logger.info("Batch '%s' HDFS commit verified (%d unique batch records).", batch_entry["batch_id"], unique_count)
 
-        # 8. PostgreSQL Data Warehouse Sink (Fail-Closed Idempotent Anti-Join)
+        # 5. PostgreSQL Data Warehouse Sink (skip if already POSTGRES_COMMITTED)
         if args.enable_postgres:
-            pg_url = f"jdbc:postgresql://{args.postgres_host}:{args.postgres_port}/{args.postgres_db}"
-            pg_table = "fact_klines_min"
-            logger.info("Preparing PostgreSQL DW sink to %s (table: %s)", pg_url, pg_table)
-
-            # Map DataFrame fields to match fact_klines_min DDL exactly:
-            # open_time (timestamp), symbol, open, high, low, close, volume, quote_volume,
-            # number_of_trades, taker_buy_volume, taker_buy_quote_volume, processed_at
-            df_pg_source = df_unique.select(
-                F.col("open_time_dt").alias("open_time"),
-                F.col("symbol"),
-                F.col("open"),
-                F.col("high"),
-                F.col("low"),
-                F.col("close"),
-                F.col("volume"),
-                F.col("quote_asset_volume").alias("quote_volume"),
-                F.col("number_of_trades"),
-                F.col("taker_buy_base_volume").alias("taker_buy_volume"),
-                F.col("taker_buy_quote_volume").alias("taker_buy_quote_volume"),
-                F.col("processed_at"),
-            )
-
-            # Idempotency check: Read existing keys from fact_klines_min to avoid duplicate insertion on rerun.
-            # Fail-closed error handling: abort the job if the existing keys cannot be queried.
-            try:
-                existing_keys_df = (
-                    spark.read.format("jdbc")
-                    .option("url", pg_url)
-                    .option("dbtable", f"(SELECT open_time, symbol FROM {pg_table}) AS existing_keys")
-                    .option("user", args.postgres_user)
-                    .option("password", args.postgres_password)
-                    .option("driver", "org.postgresql.Driver")
-                    .load()
-                )
-
-                # Filter out records already present in DW
-                df_to_insert = df_pg_source.join(
-                    existing_keys_df,
-                    on=["open_time", "symbol"],
-                    how="left_anti",
-                )
-            except Exception as e:
-                logger.error(
-                    "Database query failure while reading existing keys from PostgreSQL '%s' for anti-join: %s",
-                    pg_table,
-                    e,
-                )
-                raise RuntimeError(
-                    f"Aborting job to prevent duplicate PostgreSQL insertion: unable to verify existing keys from '{pg_table}': {e}"
-                ) from e
-
-            new_insert_count = df_to_insert.count()
-            logger.info("Identified %d new records to insert into PostgreSQL '%s'", new_insert_count, pg_table)
-
-            if new_insert_count > 0:
-                (
-                    df_to_insert.write
-                    .format("jdbc")
-                    .option("url", pg_url)
-                    .option("dbtable", pg_table)
-                    .option("user", args.postgres_user)
-                    .option("password", args.postgres_password)
-                    .option("driver", "org.postgresql.Driver")
-                    .mode("append")
-                    .save()
-                )
-                metrics["postgres_records_written"] = new_insert_count
-                logger.info("Successfully appended %d records to PostgreSQL DW.", new_insert_count)
+            if batch_entry.get("postgres_status") == STATUS_POSTGRES_COMMITTED:
+                logger.info("Batch '%s' PostgreSQL already committed (%d records). Skipping JDBC write.",
+                            batch_entry["batch_id"], batch_entry.get("postgres_committed_records", 0))
+                metrics["postgres_records_written"] = batch_entry.get("postgres_committed_records", 0)
             else:
-                logger.info("All records already exist in PostgreSQL DW. 0 inserted (idempotent run).")
+                pg_url = f"jdbc:postgresql://{args.postgres_host}:{args.postgres_port}/{args.postgres_db}"
+                pg_table = "fact_klines_min"
+                logger.info("Preparing PostgreSQL DW sink to %s (table: %s)", pg_url, pg_table)
 
-        # 9. Persist Offset State Checkpoint to HDFS for Reliable Resumption
+                df_pg_source = df_unique.select(
+                    F.col("open_time_dt").alias("open_time"),
+                    F.col("symbol"),
+                    F.col("open"),
+                    F.col("high"),
+                    F.col("low"),
+                    F.col("close"),
+                    F.col("volume"),
+                    F.coalesce(F.col("quote_asset_volume"), F.lit(0.0)).alias("quote_volume"),
+                    F.coalesce(F.col("number_of_trades"), F.lit(0)).alias("number_of_trades"),
+                    F.coalesce(F.col("taker_buy_base_volume"), F.lit(0.0)).alias("taker_buy_volume"),
+                    F.coalesce(F.col("taker_buy_quote_volume"), F.lit(0.0)).alias("taker_buy_quote_volume"),
+                    F.col("processed_at"),
+                )
+
+                try:
+                    min_t_str = summary_row["min_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
+                    max_t_str = summary_row["max_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
+                    symbols_sql = ", ".join(f"'{s}'" for s in batch_symbols)
+                    bounded_query = (
+                        f"(SELECT open_time, symbol FROM {pg_table} "
+                        f"WHERE symbol IN ({symbols_sql}) "
+                        f"AND open_time >= TIMESTAMP '{min_t_str}' "
+                        f"AND open_time <= TIMESTAMP '{max_t_str}') AS existing_keys"
+                    )
+                    existing_keys_df = (
+                        spark.read.format("jdbc")
+                        .option("url", pg_url)
+                        .option("dbtable", bounded_query)
+                        .option("user", args.postgres_user)
+                        .option("password", args.postgres_password)
+                        .option("driver", "org.postgresql.Driver")
+                        .load()
+                    )
+                    df_to_insert = df_pg_source.join(
+                        existing_keys_df,
+                        on=["open_time", "symbol"],
+                        how="left_anti",
+                    )
+                    (
+                        df_to_insert.write
+                        .format("jdbc")
+                        .option("url", pg_url)
+                        .option("dbtable", pg_table)
+                        .option("user", args.postgres_user)
+                        .option("password", args.postgres_password)
+                        .option("driver", "org.postgresql.Driver")
+                        .option("batchsize", "10000")
+                        .option("reWriteBatchedInserts", "true")
+                        .mode("append")
+                        .save()
+                    )
+                    batch_entry["postgres_status"] = STATUS_POSTGRES_COMMITTED
+                    batch_entry["postgres_committed_records"] = unique_count
+                    metrics["postgres_records_written"] = unique_count
+                    upsert_batch_entry(manifest, batch_entry)
+                    save_manifest_hdfs(spark, args.hdfs_namenode, args.manifest_path, manifest)
+                    logger.info("Batch '%s' PostgreSQL commit succeeded.", batch_entry["batch_id"])
+                except Exception as e:
+                    batch_entry["last_error"] = str(e)
+                    batch_entry["processing_status"] = STATUS_FAILED
+                    upsert_batch_entry(manifest, batch_entry)
+                    save_manifest_hdfs(spark, args.hdfs_namenode, args.manifest_path, manifest)
+                    logger.error("PostgreSQL sink failure in batch '%s': %s", batch_entry["batch_id"], e)
+                    raise RuntimeError(f"PostgreSQL sink failure in batch '{batch_entry['batch_id']}': {e}") from e
+        else:
+            batch_entry["postgres_status"] = STATUS_POSTGRES_COMMITTED
+
+        # 6. Mark COMPLETE and advance offsets.json ONLY after both sinks are committed
+        batch_entry["processing_status"] = STATUS_COMPLETE
+        batch_entry["completed_at"] = utc_now_iso()
+        upsert_batch_entry(manifest, batch_entry)
+        save_manifest_hdfs(spark, args.hdfs_namenode, args.manifest_path, manifest)
+
         if args.offset_state_path and end_offsets_json:
             save_offset_state(
                 spark=spark,
                 hdfs_namenode=args.hdfs_namenode,
                 state_path=args.offset_state_path,
                 end_offsets_json=end_offsets_json,
+                topic=args.kafka_topic,
             )
 
     finally:
+        if df_parsed is not None:
+            try:
+                df_parsed.unpersist()
+            except Exception:
+                pass
+        if df_unique is not None:
+            try:
+                df_unique.unpersist()
+            except Exception:
+                pass
+        if lock_acquired:
+            release_hdfs_lock(
+                spark=spark,
+                hdfs_namenode=args.hdfs_namenode,
+                lock_path=lock_path,
+                owner_id=lock_owner_id,
+            )
         spark.stop()
         logger.info("Spark session cleanly terminated.")
 
@@ -590,8 +876,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-records-per-partition",
         type=int,
-        default=None,
+        default=int(os.environ.get("MAX_RECORDS_PER_PARTITION", "50000")),
         help="Maximum records to consume per Kafka partition (enforces bounded batch boundary)",
+    )
+    parser.add_argument(
+        "--manifest-path",
+        default=os.environ.get("HDFS_BATCH_MANIFEST_PATH", "/data/crypto/checkpoints/historical_batch_manifest.json"),
+        help="HDFS path to persistent batch recovery manifest JSON",
     )
     parser.add_argument(
         "--allow-unbounded",
@@ -620,6 +911,17 @@ def parse_args() -> argparse.Namespace:
         "--offset-state-path",
         default=os.environ.get("HDFS_OFFSET_STATE_PATH", "/data/crypto/checkpoints/historical_batch/offsets.json"),
         help="HDFS path to persist and load Kafka partition offset state for auto-resumption",
+    )
+    parser.add_argument(
+        "--lock-path",
+        default=os.environ.get("HDFS_BATCH_LOCK_PATH", None),
+        help="Optional HDFS lock file path (defaults to _LOCK next to offset-state-path)",
+    )
+    parser.add_argument(
+        "--lock-ttl-seconds",
+        type=int,
+        default=int(os.environ.get("HDFS_BATCH_LOCK_TTL_SECONDS", "7200")),
+        help="Stale lock TTL in seconds before automatic reclamation",
     )
 
     # PostgreSQL DW Options

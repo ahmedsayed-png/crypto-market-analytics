@@ -310,3 +310,275 @@ def normalise_ws_kline(
         "data_source": "realtime",
         "ingested_at": now_iso,
     }
+
+
+# ---------------------------------------------------------------------------
+# Trades Canonical Schema & Normalisation
+# ---------------------------------------------------------------------------
+
+CANONICAL_TRADE_FIELDS = (
+    "symbol",
+    "trade_type",
+    "trade_id",
+    "price",
+    "quantity",
+    "quote_quantity",
+    "trade_time",
+    "is_buyer_maker",
+    "source",
+)
+
+
+@dataclass(frozen=True)
+class CanonicalTradeMessage:
+    """Canonical trade event supporting both REST raw trades and WS aggTrades."""
+    symbol: str
+    trade_type: str  # 'raw' (REST) or 'agg' (WebSocket @aggTrade)
+    trade_id: int
+    price: float
+    quantity: float
+    quote_quantity: float
+    trade_time: int
+    is_buyer_maker: bool
+    source: str
+    raw_trade_id: Optional[int] = None
+    aggregate_trade_id: Optional[int] = None
+    first_trade_id: Optional[int] = None
+    last_trade_id: Optional[int] = None
+    data_source: str = ""
+    ingested_at: str = ""
+    received_at: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        if not data.get("data_source"):
+            data["data_source"] = self.source
+        if not data.get("ingested_at"):
+            data["ingested_at"] = datetime.now(tz=timezone.utc).isoformat()
+        return data
+
+
+def validate_trade_dict(record: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    """Validate a trade dictionary against the canonical Trade schema."""
+    if not isinstance(record, dict):
+        return False, "Record must be a dictionary"
+    for field_name in CANONICAL_TRADE_FIELDS:
+        if field_name not in record:
+            return False, f"Missing required trade field: {field_name}"
+    if not isinstance(record["symbol"], str) or not record["symbol"].strip():
+        return False, f"Invalid symbol: {record.get('symbol')}"
+    if record["trade_type"] not in ("raw", "agg"):
+        return False, f"Invalid trade_type: {record.get('trade_type')}"
+    if not isinstance(record["trade_id"], int) or record["trade_id"] <= 0:
+        return False, f"Invalid trade_id: {record.get('trade_id')}"
+    for num_field in ("price", "quantity"):
+        val = record.get(num_field)
+        if not isinstance(val, (int, float)) or val <= 0:
+            return False, f"Trade '{num_field}' must be positive: {val}"
+    if not isinstance(record.get("quote_quantity"), (int, float)) or record["quote_quantity"] < 0:
+        return False, f"Invalid quote_quantity: {record.get('quote_quantity')}"
+    if not isinstance(record.get("trade_time"), int) or record["trade_time"] <= 0:
+        return False, f"Invalid trade_time: {record.get('trade_time')}"
+    if not isinstance(record.get("is_buyer_maker"), bool):
+        return False, f"is_buyer_maker must be boolean"
+    if record.get("source") not in ("historical", "realtime"):
+        return False, f"Invalid source: {record.get('source')}"
+    return True, None
+
+
+def normalise_rest_trade(raw: Dict[str, Any], symbol: str) -> Dict[str, Any]:
+    """Convert Binance REST /api/v3/trades record to canonical Trade schema."""
+    tid = int(raw["id"])
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    return {
+        "symbol": symbol.strip().upper(),
+        "trade_type": "raw",
+        "trade_id": tid,
+        "raw_trade_id": tid,
+        "aggregate_trade_id": None,
+        "first_trade_id": None,
+        "last_trade_id": None,
+        "price": float(raw["price"]),
+        "quantity": float(raw["qty"]),
+        "quote_quantity": float(raw["quoteQty"]),
+        "trade_time": int(raw["time"]),
+        "is_buyer_maker": bool(raw["isBuyerMaker"]),
+        "source": "historical",
+        "data_source": "historical",
+        "ingested_at": now_iso,
+        "received_at": None,
+    }
+
+
+def normalise_ws_agg_trade(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert Binance WS @aggTrade frame to canonical Trade schema."""
+    agg_id = int(data["a"])
+    price = float(data.get("p", 0.0))
+    qty = float(data.get("q", 0.0))
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    return {
+        "symbol": str(data.get("s", "")).strip().upper(),
+        "trade_type": "agg",
+        "trade_id": agg_id,
+        "raw_trade_id": None,
+        "aggregate_trade_id": agg_id,
+        "first_trade_id": int(data["f"]) if data.get("f") is not None else None,
+        "last_trade_id": int(data["l"]) if data.get("l") is not None else None,
+        "price": price,
+        "quantity": qty,
+        "quote_quantity": price * qty,
+        "trade_time": int(data.get("T", 0)),
+        "is_buyer_maker": bool(data.get("m", False)),
+        "source": "realtime",
+        "data_source": "realtime",
+        "received_at": now_iso,
+        "ingested_at": now_iso,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Order Book Canonical Schema & Normalisation
+# ---------------------------------------------------------------------------
+
+CANONICAL_ORDER_BOOK_FIELDS = (
+    "symbol",
+    "last_update_id",
+    "bids",
+    "asks",
+    "levels",
+    "source",
+)
+
+
+def validate_order_book_dict(record: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    """Validate an order book snapshot dictionary."""
+    if not isinstance(record, dict):
+        return False, "Record must be a dictionary"
+    for field_name in CANONICAL_ORDER_BOOK_FIELDS:
+        if field_name not in record:
+            return False, f"Missing required order book field: {field_name}"
+    if not isinstance(record["symbol"], str) or not record["symbol"].strip():
+        return False, f"Invalid symbol: {record.get('symbol')}"
+    if not isinstance(record["last_update_id"], int) or record["last_update_id"] <= 0:
+        return False, f"Invalid last_update_id: {record.get('last_update_id')}"
+    if not isinstance(record["bids"], list) or not isinstance(record["asks"], list):
+        return False, "bids and asks must be lists"
+    if record.get("source") not in ("historical", "realtime"):
+        return False, f"Invalid source: {record.get('source')}"
+    return True, None
+
+
+def normalise_rest_order_book(raw: Dict[str, Any], symbol: str) -> Dict[str, Any]:
+    """Convert Binance REST /api/v3/depth snapshot to canonical Order Book schema."""
+    bids = [[float(p), float(q)] for p, q in raw.get("bids", [])]
+    asks = [[float(p), float(q)] for p, q in raw.get("asks", [])]
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    return {
+        "symbol": symbol.strip().upper(),
+        "last_update_id": int(raw["lastUpdateId"]),
+        "bids": bids,
+        "asks": asks,
+        "levels": len(bids),
+        "source": "historical",
+        "data_source": "historical",
+        "ingested_at": now_iso,
+        "received_at": None,
+    }
+
+
+def normalise_ws_order_book(data: Dict[str, Any], symbol: str) -> Dict[str, Any]:
+    """Convert Binance WS @depth20 frame to canonical Order Book schema."""
+    bids = [[float(p), float(q)] for p, q in data.get("bids", [])]
+    asks = [[float(p), float(q)] for p, q in data.get("asks", [])]
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    return {
+        "symbol": symbol.strip().upper(),
+        "last_update_id": int(data.get("lastUpdateId", 0)),
+        "bids": bids,
+        "asks": asks,
+        "levels": len(bids),
+        "source": "realtime",
+        "data_source": "realtime",
+        "received_at": now_iso,
+        "ingested_at": now_iso,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Ticker Canonical Schema & Normalisation
+# ---------------------------------------------------------------------------
+
+CANONICAL_TICKER_FIELDS = (
+    "symbol",
+    "last_price",
+    "open_time",
+    "close_time",
+    "count",
+    "source",
+)
+
+
+def validate_ticker_dict(record: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    """Validate a 24h ticker dictionary."""
+    if not isinstance(record, dict):
+        return False, "Record must be a dictionary"
+    for field_name in CANONICAL_TICKER_FIELDS:
+        if field_name not in record:
+            return False, f"Missing required ticker field: {field_name}"
+    if not isinstance(record["symbol"], str) or not record["symbol"].strip():
+        return False, f"Invalid symbol: {record.get('symbol')}"
+    if not isinstance(record.get("last_price"), (int, float)) or record["last_price"] <= 0:
+        return False, f"Invalid last_price: {record.get('last_price')}"
+    if not isinstance(record.get("close_time"), int) or record["close_time"] <= 0:
+        return False, f"Invalid close_time: {record.get('close_time')}"
+    if record.get("source") not in ("historical", "realtime"):
+        return False, f"Invalid source: {record.get('source')}"
+    return True, None
+
+
+def normalise_rest_ticker(raw: Dict[str, Any], symbol: str) -> Dict[str, Any]:
+    """Convert Binance REST /api/v3/ticker/24hr response to canonical Ticker schema."""
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    return {
+        "symbol": symbol.strip().upper(),
+        "price_change": float(raw["priceChange"]),
+        "price_change_pct": float(raw["priceChangePercent"]),
+        "weighted_avg_price": float(raw["weightedAvgPrice"]),
+        "open_price": float(raw["openPrice"]),
+        "high_price": float(raw["highPrice"]),
+        "low_price": float(raw["lowPrice"]),
+        "last_price": float(raw["lastPrice"]),
+        "volume": float(raw["volume"]),
+        "quote_volume": float(raw["quoteVolume"]),
+        "open_time": int(raw["openTime"]),
+        "close_time": int(raw["closeTime"]),
+        "count": int(raw["count"]),
+        "source": "historical",
+        "data_source": "historical",
+        "ingested_at": now_iso,
+        "received_at": None,
+    }
+
+
+def normalise_ws_ticker(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert Binance WS @ticker frame to canonical Ticker schema."""
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    return {
+        "symbol": str(data.get("s", "")).strip().upper(),
+        "price_change": float(data.get("p", 0.0)),
+        "price_change_pct": float(data.get("P", 0.0)),
+        "weighted_avg_price": float(data.get("w", 0.0)),
+        "open_price": float(data.get("o", 0.0)),
+        "high_price": float(data.get("h", 0.0)),
+        "low_price": float(data.get("l", 0.0)),
+        "last_price": float(data.get("c", 0.0)),
+        "volume": float(data.get("v", 0.0)),
+        "quote_volume": float(data.get("q", 0.0)),
+        "open_time": int(data.get("O", 0)),
+        "close_time": int(data.get("C", 0)),
+        "count": int(data.get("n", 0)),
+        "source": "realtime",
+        "data_source": "realtime",
+        "received_at": now_iso,
+        "ingested_at": now_iso,
+    }

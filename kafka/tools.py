@@ -137,24 +137,43 @@ def inspect_consumer_groups(bootstrap_servers: str) -> None:
         admin.close()
 
 
+DEFAULT_TEST_TOPIC = "team_test"
+PRODUCTION_TOPICS = frozenset({
+    "crypto_klines_historical",
+    "crypto_klines_streaming",
+    "market_klines",
+    "market_trades",
+    "order_book_events",
+    "ticker_events",
+})
+
+
 def publish_test_message(
     bootstrap_servers: str,
-    topic: str,
+    topic: str = DEFAULT_TEST_TOPIC,
     symbol: str = "BTCUSDT",
     data_source: str = "historical",
     interval: str = "1m",
     is_closed: bool = True,
+    allow_prod_topic: bool = False,
 ) -> Dict[str, Any]:
     """Publish a validated canonical Unified Event Schema Kline message to Kafka."""
+    if topic in PRODUCTION_TOPICS and not allow_prod_topic:
+        raise ValueError(
+            f"Refusing to publish synthetic smoke-test message to production topic '{topic}'. "
+            f"Use '{DEFAULT_TEST_TOPIC}' or pass allow_prod_topic=True / --allow-prod-topic explicitly."
+        )
+
     print(f"\nPublishing test canonical message to topic '{topic}' (symbol={symbol}, interval={interval}, source={data_source}, is_closed={is_closed})...")
 
     now_ms = int(time.time() * 1000)
-    open_ms = now_ms - 60000
+    open_ms = ((now_ms // 60000) - 1) * 60000
+    close_ms = open_ms + 59999
     canonical = CanonicalKlineMessage(
         symbol=symbol.upper(),
         interval=interval,
         open_time=open_ms,
-        close_time=now_ms,
+        close_time=close_ms,
         open=65000.50,
         high=65120.00,
         low=64980.25,
@@ -164,7 +183,7 @@ def publish_test_message(
         number_of_trades=425,
         taker_buy_volume=6.1200,
         is_closed=is_closed,
-        event_time=now_ms,
+        event_time=close_ms,
         source=data_source,
         quote_asset_volume=809881.85,
         taker_buy_base_volume=6.1200,
@@ -177,6 +196,7 @@ def publish_test_message(
     is_valid, reason = validate_kline_dict(msg_dict)
     if not is_valid:
         raise ValueError(f"Test message failed schema validation: {reason}")
+    msg_dict["is_synthetic_test"] = True
 
     producer = KafkaProducer(
         bootstrap_servers=bootstrap_servers,
@@ -273,9 +293,10 @@ def main():
 
     # Subcommand: publish-test
     parser_pub = subparsers.add_parser("publish-test", help="Publish a canonical test Kline message")
-    parser_pub.add_argument("--topic", required=True, help="Target Kafka topic")
+    parser_pub.add_argument("--topic", default=DEFAULT_TEST_TOPIC, help=f"Target Kafka topic (default: {DEFAULT_TEST_TOPIC})")
     parser_pub.add_argument("--symbol", default="BTCUSDT", help="Crypto symbol")
     parser_pub.add_argument("--source", choices=["historical", "realtime"], default="historical", help="Data source tag")
+    parser_pub.add_argument("--allow-prod-topic", action="store_true", default=False, help="Explicitly allow publishing to a production topic")
 
     # Subcommand: consume-test
     parser_sub = subparsers.add_parser("consume-test", help="Consume messages using an ephemeral group")
@@ -291,7 +312,13 @@ def main():
     elif args.command == "inspect-groups":
         inspect_consumer_groups(args.bootstrap)
     elif args.command == "publish-test":
-        publish_test_message(args.bootstrap, args.topic, args.symbol, args.source)
+        publish_test_message(
+            args.bootstrap,
+            args.topic,
+            args.symbol,
+            args.source,
+            allow_prod_topic=args.allow_prod_topic,
+        )
     elif args.command == "consume-test":
         smoke_test_consumer(args.bootstrap, args.topic, args.max, args.timeout, args.from_beginning)
 

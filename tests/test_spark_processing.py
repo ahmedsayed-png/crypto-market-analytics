@@ -153,10 +153,10 @@ class TestSparkSchemaAndValidation(unittest.TestCase):
     def test_auxiliary_topic_schemas_importable(self):
         """Verify auxiliary streaming schemas can be imported and contain expected fields."""
         try:
-            from trades_streaming import TRADE_SPARK_SCHEMA
-            from order_book_streaming import ORDER_BOOK_SPARK_SCHEMA
-            from ticker_streaming import TICKER_SPARK_SCHEMA
+            from spark_schemas import TRADE_SPARK_SCHEMA, ORDER_BOOK_SPARK_SCHEMA, TICKER_SPARK_SCHEMA
 
+            self.assertIn("trade_type", [f.name for f in TRADE_SPARK_SCHEMA.fields])
+            self.assertIn("raw_trade_id", [f.name for f in TRADE_SPARK_SCHEMA.fields])
             self.assertIn("aggregate_trade_id", [f.name for f in TRADE_SPARK_SCHEMA.fields])
             self.assertIn("bids", [f.name for f in ORDER_BOOK_SPARK_SCHEMA.fields])
             self.assertIn("asks", [f.name for f in ORDER_BOOK_SPARK_SCHEMA.fields])
@@ -164,6 +164,207 @@ class TestSparkSchemaAndValidation(unittest.TestCase):
         except ImportError:
             # When pyspark is not installed in the local host python
             pass
+
+
+class TestBatchManifestRecovery(unittest.TestCase):
+    """Test persistent batch recovery manifest state transitions."""
+
+    def test_incomplete_batch_recovery_and_cross_sink_commit(self):
+        from batch_manifest import (
+            STATUS_COMPLETE,
+            STATUS_FAILED,
+            STATUS_HDFS_COMMITTED,
+            STATUS_PENDING,
+            STATUS_POSTGRES_COMMITTED,
+            create_batch_entry,
+            find_incomplete_batch,
+            upsert_batch_entry,
+        )
+
+        manifest = {"batches": []}
+        entry = create_batch_entry(
+            batch_id="batch_test_0001",
+            kafka_topic="crypto_klines_historical",
+            partition_offsets_start={"0": 0, "1": 0, "2": 0},
+            partition_offsets_end={"0": 50000, "1": 50000, "2": 50000},
+            expected_records=150000,
+            hdfs_output_path="/data/crypto/historical/klines",
+        )
+        upsert_batch_entry(manifest, entry)
+
+        # Simulate HDFS committed, PostgreSQL failed
+        entry["hdfs_status"] = STATUS_HDFS_COMMITTED
+        entry["hdfs_committed_records"] = 150000
+        entry["processing_status"] = STATUS_FAILED
+        entry["last_error"] = "Simulated JDBC timeout"
+        upsert_batch_entry(manifest, entry)
+
+        resumed = find_incomplete_batch(manifest)
+        self.assertIsNotNone(resumed)
+        self.assertEqual(resumed["hdfs_status"], STATUS_HDFS_COMMITTED)
+        self.assertEqual(resumed["postgres_status"], STATUS_PENDING)
+
+        # Simulate PostgreSQL recovery commit
+        resumed["postgres_status"] = STATUS_POSTGRES_COMMITTED
+        resumed["postgres_committed_records"] = 150000
+        resumed["processing_status"] = STATUS_COMPLETE
+        upsert_batch_entry(manifest, resumed)
+
+        self.assertIsNone(find_incomplete_batch(manifest))
+
+
+class TestPySparkHardening(unittest.TestCase):
+    """Isolated PySpark tests for interval alignment, manifest/offset fail-closed, and HDFS locking."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not HAS_PYSPARK:
+            raise unittest.SkipTest("PySpark not installed in current Python environment")
+        import tempfile
+        from pyspark.sql import SparkSession
+
+        cls.tmp_dir = tempfile.TemporaryDirectory()
+        cls.spark = (
+            SparkSession.builder.appName("PhaseD_UnitTests")
+            .master("local[1]")
+            .config("spark.sql.session.timeZone", "UTC")
+            .config("spark.ui.enabled", "false")
+            .getOrCreate()
+        )
+        cls.spark.sparkContext.setLogLevel("ERROR")
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "spark"):
+            cls.spark.stop()
+        if hasattr(cls, "tmp_dir"):
+            cls.tmp_dir.cleanup()
+
+    def test_interval_aware_timestamp_validation(self):
+        from pyspark.sql import functions as F
+        from spark_schemas import (
+            CANONICAL_KLINE_SPARK_SCHEMA,
+            get_kline_rejection_reason_expr,
+            get_kline_validity_expr,
+        )
+
+        base = {
+            "symbol": "BTCUSDT", "interval": "1m",
+            "open_time": 1700000040000, "close_time": 1700000099999,
+            "open": 50000.0, "high": 50100.0, "low": 49900.0, "close": 50050.0,
+            "volume": 10.0, "quote_volume": 500000.0, "quote_asset_volume": 500000.0,
+            "number_of_trades": 100, "taker_buy_volume": 5.0,
+            "taker_buy_base_volume": 5.0, "taker_buy_quote_volume": 250000.0,
+            "is_closed": True, "event_time": 1700000099999,
+            "source": "historical", "data_source": "historical", "ingested_at": "2026-10-23T00:00:00Z",
+        }
+        rows = [
+            json.dumps(base),  # valid 1m (1700000040000 % 60000 == 0)
+            json.dumps(dict(base, open_time=1700000057332, close_time=1700000117332)),  # unaligned 1m
+            json.dumps(dict(base, interval="5m", open_time=1700000100000, close_time=1700000399999)),  # valid 5m
+            json.dumps(dict(base, interval="5m", open_time=1700000040000, close_time=1700000339999)),  # unaligned 5m
+        ]
+        json_file = os.path.join(self.tmp_dir.name, "klines_validation.jsonl")
+        with open(json_file, "w") as f:
+            for r in rows:
+                f.write(r + "\n")
+        df = self.spark.read.text(json_file).select(
+            F.from_json(F.col("value"), CANONICAL_KLINE_SPARK_SCHEMA).alias("kline")
+        )
+        res = df.select(
+            get_kline_validity_expr("kline").alias("valid"),
+            get_kline_rejection_reason_expr("kline").alias("reason"),
+        ).collect()
+
+        self.assertEqual([r["valid"] for r in res], [True, False, True, False])
+        self.assertEqual(res[1]["reason"], "UNALIGNED_OPEN_TIME")
+        self.assertEqual(res[3]["reason"], "UNALIGNED_OPEN_TIME")
+
+    def test_normalize_klines_parquet_df_fills_missing_source(self):
+        from spark_schemas import normalize_klines_parquet_df
+
+        legacy_json = os.path.join(self.tmp_dir.name, "legacy_kline.json")
+        with open(legacy_json, "w") as f:
+            f.write(json.dumps({
+                "symbol": "BTCUSDT",
+                "open_time": 1700000040000,
+                "close_time": 1700000099999,
+                "quote_asset_volume": 100.0,
+                "taker_buy_base_volume": 5.0,
+                "data_source": "historical",
+            }) + "\n")
+        df = self.spark.read.json(legacy_json)
+        norm = normalize_klines_parquet_df(df).collect()[0]
+        self.assertEqual(norm["source"], "historical")
+        self.assertEqual(norm["interval"], "1m")
+
+    def test_manifest_fail_closed_and_safe_save(self):
+        from batch_manifest import load_manifest_hdfs, save_manifest_hdfs
+
+        local_fs = "file:///"
+        missing_path = os.path.join(self.tmp_dir.name, "missing_manifest.json")
+        self.assertEqual(load_manifest_hdfs(self.spark, local_fs, missing_path), {"batches": []})
+
+        corrupt_path = os.path.join(self.tmp_dir.name, "corrupt_manifest.json")
+        with open(corrupt_path, "w") as f:
+            f.write("{corrupt json")
+        with self.assertRaises(RuntimeError):
+            load_manifest_hdfs(self.spark, local_fs, corrupt_path)
+
+        valid_path = os.path.join(self.tmp_dir.name, "valid_manifest.json")
+        save_manifest_hdfs(self.spark, local_fs, valid_path, {"batches": [{"batch_id": "b1", "processing_status": "COMPLETE"}]})
+        save_manifest_hdfs(self.spark, local_fs, valid_path, {"batches": [{"batch_id": "b1", "processing_status": "COMPLETE"}, {"batch_id": "b2", "processing_status": "COMPLETE"}]})
+        loaded = load_manifest_hdfs(self.spark, local_fs, valid_path)
+        self.assertEqual(len(loaded["batches"]), 2)
+        self.assertFalse(os.path.exists(f"{valid_path}.bak"))
+
+    def test_offset_checkpoint_fail_closed_and_safe_save(self):
+        from historical_processing import load_offset_state, save_offset_state
+
+        local_fs = "file:///"
+        missing = os.path.join(self.tmp_dir.name, "missing_offsets.json")
+        self.assertIsNone(load_offset_state(self.spark, local_fs, missing, "crypto_klines_historical"))
+
+        corrupt = os.path.join(self.tmp_dir.name, "corrupt_offsets.json")
+        with open(corrupt, "w") as f:
+            f.write("not json")
+        with self.assertRaises(RuntimeError):
+            load_offset_state(self.spark, local_fs, corrupt, "crypto_klines_historical")
+
+        neg = os.path.join(self.tmp_dir.name, "neg_offsets.json")
+        with open(neg, "w") as f:
+            f.write('{"crypto_klines_historical": {"0": -5}}')
+        with self.assertRaises(RuntimeError):
+            load_offset_state(self.spark, local_fs, neg, "crypto_klines_historical")
+
+        valid = os.path.join(self.tmp_dir.name, "offsets.json")
+        save_offset_state(self.spark, local_fs, valid, '{"crypto_klines_historical": {"0": 100, "1": 200}}', topic="crypto_klines_historical")
+        loaded = load_offset_state(self.spark, local_fs, valid, "crypto_klines_historical")
+        self.assertEqual(loaded, {"0": 100, "1": 200})
+
+    def test_cross_process_lock_contention_and_stale_recovery(self):
+        import time
+        from historical_processing import acquire_hdfs_lock, release_hdfs_lock
+
+        local_fs = "file:///"
+        lock_path = os.path.join(self.tmp_dir.name, "_LOCK")
+        acquire_hdfs_lock(self.spark, local_fs, lock_path, owner_id="owner-1", ttl_seconds=60)
+        with self.assertRaises(RuntimeError):
+            acquire_hdfs_lock(self.spark, local_fs, lock_path, owner_id="owner-2", ttl_seconds=60)
+
+        # Wrong owner cannot release
+        release_hdfs_lock(self.spark, local_fs, lock_path, owner_id="owner-2")
+        self.assertTrue(os.path.exists(lock_path))
+
+        # Owner can release
+        release_hdfs_lock(self.spark, local_fs, lock_path, owner_id="owner-1")
+        self.assertFalse(os.path.exists(lock_path))
+
+        # Stale lock recovery
+        with open(lock_path, "w") as f:
+            json.dump({"owner_id": "crashed", "acquired_at": time.time() - 500, "ttl_seconds": 10}, f)
+        acquire_hdfs_lock(self.spark, local_fs, lock_path, owner_id="owner-3", ttl_seconds=10)
+        release_hdfs_lock(self.spark, local_fs, lock_path, owner_id="owner-3")
 
 
 if __name__ == "__main__":
