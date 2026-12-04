@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import uuid
 
 import pyspark
 from pyspark.ml import Pipeline, PipelineModel
@@ -44,21 +45,53 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, IntegerType, LongType, StringType, TimestampType
 
-# Ensure repo root is available
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
+# Ensure repo root and spark/apps dir are available (supports both repo and Docker /opt/spark-apps)
+APPS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+REPO_ROOT = os.path.abspath(os.path.join(APPS_DIR, "..", ".."))
+for _p in (REPO_ROOT, APPS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from spark.apps.ml.features import (
-    FEATURE_COLUMNS,
-    add_features,
-    drop_null_features,
-)
-from spark.apps.ml.labels import MS_PER_MINUTE, add_labels
-from spark.apps.ml.loader import load_klines
-from spark.apps.ml.pipeline import build_feature_stages
-from spark.apps.ml.spark_session import get_spark_session
-from spark.apps.ml.splits import split_time_series
+try:
+    from spark.apps.ml.artifacts import (
+        cleanup_dir,
+        join_path,
+        parent_dir,
+        path_exists,
+        publish_staged_dir,
+        write_json_atomic,
+        write_text_atomic,
+    )
+    from spark.apps.ml.features import (
+        FEATURE_COLUMNS,
+        add_features,
+        drop_null_features,
+    )
+    from spark.apps.ml.labels import MS_PER_MINUTE, add_labels
+    from spark.apps.ml.loader import load_klines
+    from spark.apps.ml.pipeline import build_feature_stages
+    from spark.apps.ml.spark_session import get_spark_session
+    from spark.apps.ml.splits import split_time_series
+except ImportError:
+    from ml.artifacts import (
+        cleanup_dir,
+        join_path,
+        parent_dir,
+        path_exists,
+        publish_staged_dir,
+        write_json_atomic,
+        write_text_atomic,
+    )
+    from ml.features import (
+        FEATURE_COLUMNS,
+        add_features,
+        drop_null_features,
+    )
+    from ml.labels import MS_PER_MINUTE, add_labels
+    from ml.loader import load_klines
+    from ml.pipeline import build_feature_stages
+    from ml.spark_session import get_spark_session
+    from ml.splits import split_time_series
 
 logging.basicConfig(
     level=logging.INFO,
@@ -413,115 +446,143 @@ def save_model_artifacts(
     test_predictions: DataFrame,
     metadata: Dict[str, Any],
     feature_weights: Dict[str, float],
+    model_version: Optional[str] = None,
+    overwrite: bool = False,
 ) -> str:
     """
-    Persist the fitted pipeline model, metadata, test predictions, and feature importance.
+    Persist the fitted pipeline model, metadata, test predictions, and feature importance
+    via a temporary staging directory and atomic publication (supports local and hdfs://).
 
     Artifact Structure:
-      {output_dir}/horizon_{horizon}m/{model_name}/
+      {output_dir}/horizon_{horizon}m/{model_name}[/{model_version}]/
         ├── pipeline_model/
         ├── metadata.json
         ├── feature_importance.json
-        └── test_predictions.parquet
+        ├── test_predictions.parquet
+        └── _SUCCESS
 
     Returns:
-        Path to the model directory.
+        Path/URI to the published model directory.
+
+    Raises:
+        FileExistsError: If target directory already exists and overwrite=False.
     """
-    model_dir = os.path.join(output_dir, f"horizon_{horizon}m", model_name)
-    os.makedirs(model_dir, exist_ok=True)
-
-    # 1. PipelineModel
-    pipe_path = os.path.join(model_dir, "pipeline_model")
-    fitted_pipeline.write().overwrite().save(pipe_path)
-
-    # 2. Metadata JSON
-    metadata["prediction_schema_version"] = metadata.get("prediction_schema_version", "1.0.0")
-    meta_path = os.path.join(model_dir, "metadata.json")
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(metadata, f, indent=2)
-
-    # 3. Feature Importance JSON
-    feat_path = os.path.join(model_dir, "feature_importance.json")
-    with open(feat_path, "w", encoding="utf-8") as f:
-        json.dump(feature_weights, f, indent=2)
-
-    # 4. Test Predictions Parquet (model-agnostic common schema)
-    pred_path = os.path.join(model_dir, "test_predictions.parquet")
-    save_preds_df = test_predictions
-
-    # Symbol
-    if "symbol" not in save_preds_df.columns:
-        save_preds_df = save_preds_df.withColumn("symbol", F.lit("UNKNOWN").cast(StringType()))
+    spark_session = test_predictions.sparkSession
+    if model_version:
+        model_dir = join_path(output_dir, f"horizon_{horizon}m", model_name, model_version)
     else:
-        save_preds_df = save_preds_df.withColumn("symbol", F.col("symbol").cast(StringType()))
+        model_dir = join_path(output_dir, f"horizon_{horizon}m", model_name)
 
-    # open_time (epoch ms)
-    if "open_time" not in save_preds_df.columns:
-        save_preds_df = save_preds_df.withColumn("open_time", F.lit(0).cast(LongType()))
-    else:
-        save_preds_df = save_preds_df.withColumn("open_time", F.col("open_time").cast(LongType()))
+    if path_exists(model_dir, spark=spark_session) and not overwrite:
+        raise FileExistsError(
+            f"Model artifact directory already exists at '{model_dir}'. "
+            "Provide a new model_version or pass overwrite=True explicitly."
+        )
 
-    # open_time_dt
-    if "open_time_dt" in save_preds_df.columns:
-        save_preds_df = save_preds_df.withColumn("open_time_dt", F.col("open_time_dt").cast(TimestampType()))
-    else:
-        save_preds_df = save_preds_df.withColumn("open_time_dt", (F.col("open_time") / 1000).cast(TimestampType()))
+    staging_dir = join_path(
+        parent_dir(model_dir),
+        f"._staging_{model_name}_{horizon}m_{uuid.uuid4().hex[:8]}",
+    )
 
-    # horizon_min
-    save_preds_df = save_preds_df.withColumn("horizon_min", F.lit(int(horizon)).cast(IntegerType()))
+    try:
+        # 1. PipelineModel
+        pipe_path = join_path(staging_dir, "pipeline_model")
+        fitted_pipeline.write().overwrite().save(pipe_path)
 
-    # model_name
-    save_preds_df = save_preds_df.withColumn("model_name", F.lit(str(model_name)).cast(StringType()))
+        # 2. Metadata JSON
+        metadata["prediction_schema_version"] = metadata.get("prediction_schema_version", "1.0.0")
+        if model_version:
+            metadata["model_version"] = model_version
+        meta_path = join_path(staging_dir, "metadata.json")
+        write_json_atomic(meta_path, metadata, spark=spark_session)
 
-    # label (0/1)
-    save_preds_df = save_preds_df.withColumn("label", F.col("label").cast(IntegerType()))
+        # 3. Feature Importance JSON
+        feat_path = join_path(staging_dir, "feature_importance.json")
+        write_json_atomic(feat_path, feature_weights, spark=spark_session)
 
-    # prediction (0/1)
-    save_preds_df = save_preds_df.withColumn("prediction", F.col("prediction").cast(IntegerType()))
+        # 4. Test Predictions Parquet (model-agnostic common schema)
+        pred_path = join_path(staging_dir, "test_predictions.parquet")
+        save_preds_df = test_predictions
 
-    # p_up (probability of class 1, extracted from vector)
-    if "p_up" in save_preds_df.columns:
-        save_preds_df = save_preds_df.withColumn("p_up", F.col("p_up").cast(DoubleType()))
-    elif "probability" in save_preds_df.columns:
-        save_preds_df = save_preds_df.withColumn("p_up", vector_to_array(F.col("probability"))[1].cast(DoubleType()))
-    else:
-        save_preds_df = save_preds_df.withColumn("p_up", F.col("prediction").cast(DoubleType()))
+        # Symbol
+        if "symbol" not in save_preds_df.columns:
+            save_preds_df = save_preds_df.withColumn("symbol", F.lit("UNKNOWN").cast(StringType()))
+        else:
+            save_preds_df = save_preds_df.withColumn("symbol", F.col("symbol").cast(StringType()))
 
-    # current_close
-    if "current_close" in save_preds_df.columns:
-        save_preds_df = save_preds_df.withColumn("current_close", F.col("current_close").cast(DoubleType()))
-    elif "close" in save_preds_df.columns:
-        save_preds_df = save_preds_df.withColumn("current_close", F.col("close").cast(DoubleType()))
-    else:
-        save_preds_df = save_preds_df.withColumn("current_close", F.lit(0.0).cast(DoubleType()))
+        # open_time (epoch ms)
+        if "open_time" not in save_preds_df.columns:
+            save_preds_df = save_preds_df.withColumn("open_time", F.lit(0).cast(LongType()))
+        else:
+            save_preds_df = save_preds_df.withColumn("open_time", F.col("open_time").cast(LongType()))
 
-    # future_return (realized future_return_{h}m, NOT NULL for scored rows)
-    fut_col = f"future_return_{horizon}m"
-    if fut_col in save_preds_df.columns:
-        save_preds_df = save_preds_df.withColumn("future_return", F.col(fut_col).cast(DoubleType()))
-    elif "future_return" in save_preds_df.columns:
-        save_preds_df = save_preds_df.withColumn("future_return", F.col("future_return").cast(DoubleType()))
-    else:
-        save_preds_df = save_preds_df.withColumn("future_return", F.lit(0.0).cast(DoubleType()))
+        # open_time_dt
+        if "open_time_dt" in save_preds_df.columns:
+            save_preds_df = save_preds_df.withColumn("open_time_dt", F.col("open_time_dt").cast(TimestampType()))
+        else:
+            save_preds_df = save_preds_df.withColumn("open_time_dt", (F.col("open_time") / 1000).cast(TimestampType()))
 
-    save_preds_df = save_preds_df.filter(F.col("future_return").isNotNull())
+        # horizon_min
+        save_preds_df = save_preds_df.withColumn("horizon_min", F.lit(int(horizon)).cast(IntegerType()))
 
-    pred_cols = [
-        "symbol",
-        "open_time",
-        "open_time_dt",
-        "horizon_min",
-        "model_name",
-        "label",
-        "prediction",
-        "p_up",
-        "current_close",
-        "future_return",
-    ]
-    save_preds_df.select(*pred_cols).write.mode("overwrite").parquet(pred_path)
+        # model_name
+        save_preds_df = save_preds_df.withColumn("model_name", F.lit(str(model_name)).cast(StringType()))
 
-    logger.info("Artifacts successfully saved to: %s", model_dir)
-    return model_dir
+        # label (0/1)
+        save_preds_df = save_preds_df.withColumn("label", F.col("label").cast(IntegerType()))
+
+        # prediction (0/1)
+        save_preds_df = save_preds_df.withColumn("prediction", F.col("prediction").cast(IntegerType()))
+
+        # p_up (probability of class 1, extracted from vector)
+        if "p_up" in save_preds_df.columns:
+            save_preds_df = save_preds_df.withColumn("p_up", F.col("p_up").cast(DoubleType()))
+        elif "probability" in save_preds_df.columns:
+            save_preds_df = save_preds_df.withColumn("p_up", vector_to_array(F.col("probability"))[1].cast(DoubleType()))
+        else:
+            save_preds_df = save_preds_df.withColumn("p_up", F.col("prediction").cast(DoubleType()))
+
+        # current_close
+        if "current_close" in save_preds_df.columns:
+            save_preds_df = save_preds_df.withColumn("current_close", F.col("current_close").cast(DoubleType()))
+        elif "close" in save_preds_df.columns:
+            save_preds_df = save_preds_df.withColumn("current_close", F.col("close").cast(DoubleType()))
+        else:
+            save_preds_df = save_preds_df.withColumn("current_close", F.lit(0.0).cast(DoubleType()))
+
+        # future_return (realized future_return_{h}m, NOT NULL for scored rows)
+        fut_col = f"future_return_{horizon}m"
+        if fut_col in save_preds_df.columns:
+            save_preds_df = save_preds_df.withColumn("future_return", F.col(fut_col).cast(DoubleType()))
+        elif "future_return" in save_preds_df.columns:
+            save_preds_df = save_preds_df.withColumn("future_return", F.col("future_return").cast(DoubleType()))
+        else:
+            save_preds_df = save_preds_df.withColumn("future_return", F.lit(0.0).cast(DoubleType()))
+
+        save_preds_df = save_preds_df.filter(F.col("future_return").isNotNull())
+
+        pred_cols = [
+            "symbol",
+            "open_time",
+            "open_time_dt",
+            "horizon_min",
+            "model_name",
+            "label",
+            "prediction",
+            "p_up",
+            "current_close",
+            "future_return",
+        ]
+        save_preds_df.select(*pred_cols).write.mode("overwrite").parquet(pred_path)
+
+        # 5. Completion marker written last inside staging, then atomic publish
+        write_text_atomic(join_path(staging_dir, "_SUCCESS"), "", spark=spark_session)
+        publish_staged_dir(staging_dir, model_dir, overwrite=overwrite, spark=spark_session)
+
+        logger.info("Artifacts successfully published to: %s", model_dir)
+        return model_dir
+    finally:
+        cleanup_dir(staging_dir, spark=spark_session)
 
 
 def format_results_table(results: List[Dict[str, Any]]) -> str:
@@ -582,6 +643,8 @@ def run_training_job(
     param_grid_override: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     quick: bool = False,
     spark: Optional[SparkSession] = None,
+    model_version: Optional[str] = None,
+    overwrite: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Execute full cryptocurrency ML model training and validation pipeline.
@@ -731,6 +794,8 @@ def run_training_job(
                 test_predictions=model_result["test_predictions"],
                 metadata=metadata,
                 feature_weights=model_result["feature_importance"],
+                model_version=model_version,
+                overwrite=overwrite,
             )
 
             summary_item = {
@@ -814,6 +879,17 @@ def main() -> None:
         action="store_true",
         help="Run fast with 1 hyperparameter point per model",
     )
+    parser.add_argument(
+        "--model-version",
+        default=None,
+        help="Optional model version subdirectory (prevents overwriting prior versions)",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=False,
+        help="Explicitly allow replacing an existing model artifact directory",
+    )
 
     args = parser.parse_args()
 
@@ -833,6 +909,8 @@ def main() -> None:
         sample_fraction=args.sample_fraction,
         conservative_purge=args.conservative_purge,
         quick=args.quick,
+        model_version=args.model_version,
+        overwrite=args.overwrite,
     )
 
 

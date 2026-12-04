@@ -24,13 +24,19 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
-# Ensure repo root is available
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
+# Ensure repo root and spark/apps dir are available (supports both repo and Docker /opt/spark-apps)
+APPS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+REPO_ROOT = os.path.abspath(os.path.join(APPS_DIR, "..", ".."))
+for _p in (REPO_ROOT, APPS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from spark.apps.ml.features import drop_null_features
-from spark.apps.ml.labels import MS_PER_MINUTE
+try:
+    from spark.apps.ml.features import drop_null_features
+    from spark.apps.ml.labels import MS_PER_MINUTE
+except ImportError:
+    from ml.features import drop_null_features
+    from ml.labels import MS_PER_MINUTE
 
 logger = logging.getLogger("crypto_ml_splits")
 

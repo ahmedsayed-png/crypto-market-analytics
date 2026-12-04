@@ -20,6 +20,33 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+APPS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+REPO_ROOT = os.path.abspath(os.path.join(APPS_DIR, "..", ".."))
+for _p in (REPO_ROOT, APPS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    from spark.apps.ml.artifacts import (
+        is_remote_uri,
+        join_path,
+        path_exists,
+        read_json,
+        read_predictions_parquet,
+        write_text_atomic,
+    )
+    from spark.apps.ml.spark_session import get_spark_session
+except ImportError:
+    from ml.artifacts import (
+        is_remote_uri,
+        join_path,
+        path_exists,
+        read_json,
+        read_predictions_parquet,
+        write_text_atomic,
+    )
+    from ml.spark_session import get_spark_session
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] [%(name)s]: %(message)s",
@@ -599,14 +626,29 @@ def run_backtest_strategy(
 # ============================================================================
 
 
-def diagnose_60m_logreg(models_dir: str) -> Dict[str, Any]:
+def _model_artifact_dir(
+    models_dir: str,
+    horizon: int,
+    model_name: str,
+    model_version: Optional[str] = None,
+) -> str:
+    if model_version:
+        return join_path(models_dir, f"horizon_{horizon}m", model_name, model_version)
+    return join_path(models_dir, f"horizon_{horizon}m", model_name)
+
+
+def diagnose_60m_logreg(
+    models_dir: str,
+    model_version: Optional[str] = None,
+    spark: Any = None,
+) -> Dict[str, Any]:
     """
     Inspect horizon_60m logreg metadata.json and feature_importance.json to diagnose
     degeneracy (AUC=0.5000, F1=0.318).
     """
-    lr_dir = os.path.join(models_dir, "horizon_60m", "logreg")
-    meta_path = os.path.join(lr_dir, "metadata.json")
-    feat_path = os.path.join(lr_dir, "feature_importance.json")
+    lr_dir = _model_artifact_dir(models_dir, 60, "logreg", model_version=model_version)
+    meta_path = join_path(lr_dir, "metadata.json")
+    feat_path = join_path(lr_dir, "feature_importance.json")
 
     diagnosis = {
         "found": False,
@@ -617,15 +659,13 @@ def diagnose_60m_logreg(models_dir: str) -> Dict[str, Any]:
         "notes": "",
     }
 
-    if not os.path.exists(meta_path) or not os.path.exists(feat_path):
+    if not path_exists(meta_path, spark=spark) or not path_exists(feat_path, spark=spark):
         diagnosis["notes"] = f"Directory not found: {lr_dir}"
         return diagnosis
 
     diagnosis["found"] = True
-    with open(meta_path, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-    with open(feat_path, "r", encoding="utf-8") as f:
-        feats = json.load(f)
+    meta = read_json(meta_path, spark=spark)
+    feats = read_json(feat_path, spark=spark)
 
     diagnosis["hyperparameters"] = meta.get("hyperparameters", {})
     intercept = feats.get("_intercept", 0.0)
@@ -653,16 +693,18 @@ def extract_top_feature_importance(
     horizons: Sequence[int],
     models: Sequence[str],
     top_k: int = 10,
+    model_version: Optional[str] = None,
+    spark: Any = None,
 ) -> Dict[Tuple[int, str], List[Tuple[str, float]]]:
     """Retrieve top K features by absolute magnitude for each horizon and model."""
     top_features: Dict[Tuple[int, str], List[Tuple[str, float]]] = {}
     for h in horizons:
         for m in models:
-            feat_path = os.path.join(models_dir, f"horizon_{h}m", m, "feature_importance.json")
-            if not os.path.exists(feat_path):
+            model_dir = _model_artifact_dir(models_dir, h, m, model_version=model_version)
+            feat_path = join_path(model_dir, "feature_importance.json")
+            if not path_exists(feat_path, spark=spark):
                 continue
-            with open(feat_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = read_json(feat_path, spark=spark)
             items = [(k, v) for k, v in data.items() if k != "_intercept"]
             # Sort by absolute value descending
             items_sorted = sorted(items, key=lambda x: abs(x[1]), reverse=True)[:top_k]
@@ -686,6 +728,7 @@ def generate_markdown_report(
     block_minutes: int,
     fee_bps: float,
     output_path: str,
+    spark: Any = None,
 ) -> str:
     """Construct full GitHub-Flavored Markdown evaluation report."""
 
@@ -1029,9 +1072,7 @@ def generate_markdown_report(
     )
 
     report_content = "\n".join(md)
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    with open(output_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(report_content)
+    write_text_atomic(output_path, report_content, spark=spark)
 
     logger.info("Evaluation report successfully written to: %s", output_path)
     return report_content
@@ -1051,128 +1092,142 @@ def run_evaluation(
     n_boot: int = 500,
     seed: int = 42,
     output_path: str = "docs/ml_evaluation_report.md",
+    model_version: Optional[str] = None,
+    spark: Any = None,
 ) -> Dict[str, Any]:
-    """Execute end-to-end evaluation suite on stored model predictions."""
+    """Execute end-to-end evaluation suite on stored model predictions (local or HDFS)."""
     logger.info("Initiating model evaluation from directory: %s", models_dir)
 
-    evaluation_summary: List[Dict[str, Any]] = []
-    symbol_breakdown: Dict[Tuple[int, str], Dict[str, Dict[str, float]]] = {}
-    stability_breakdown: Dict[Tuple[int, str], List[Dict[str, Any]]] = {}
-    calibration_results: Dict[Tuple[int, str], Tuple[List[Dict[str, Any]], float]] = {}
-    backtest_results: List[Dict[str, Any]] = []
+    created_spark = False
+    if spark is None and (is_remote_uri(models_dir) or is_remote_uri(output_path)):
+        spark = get_spark_session(app_name="CryptoMLEvaluation")
+        created_spark = True
 
-    models = ["logreg", "rf", "gbt"]
+    try:
+        evaluation_summary: List[Dict[str, Any]] = []
+        symbol_breakdown: Dict[Tuple[int, str], Dict[str, Dict[str, float]]] = {}
+        stability_breakdown: Dict[Tuple[int, str], List[Dict[str, Any]]] = {}
+        calibration_results: Dict[Tuple[int, str], Tuple[List[Dict[str, Any]], float]] = {}
+        backtest_results: List[Dict[str, Any]] = []
 
-    for h in horizons:
-        for m in models:
-            pred_file = os.path.join(models_dir, f"horizon_{h}m", m, "test_predictions.parquet")
-            meta_file = os.path.join(models_dir, f"horizon_{h}m", m, "metadata.json")
+        models = ["logreg", "rf", "gbt"]
 
-            if not os.path.exists(pred_file):
-                logger.warning("Predictions not found at: %s. Skipping.", pred_file)
-                continue
+        for h in horizons:
+            for m in models:
+                model_dir = _model_artifact_dir(models_dir, h, m, model_version=model_version)
+                pred_file = join_path(model_dir, "test_predictions.parquet")
+                meta_file = join_path(model_dir, "metadata.json")
 
-            df = pd.read_parquet(pred_file)
-            missing = set(REQUIRED_PREDICTION_COLUMNS) - set(df.columns)
-            if missing:
-                raise ValueError(f"File {pred_file} missing required columns: {missing}")
+                if not path_exists(pred_file, spark=spark):
+                    logger.warning("Predictions not found at: %s. Skipping.", pred_file)
+                    continue
 
-            metadata: Dict[str, Any] = {}
-            if os.path.exists(meta_file):
-                with open(meta_file, "r", encoding="utf-8") as f:
-                    metadata = json.load(f)
+                df = read_predictions_parquet(pred_file, spark=spark)
+                missing = set(REQUIRED_PREDICTION_COLUMNS) - set(df.columns)
+                if missing:
+                    raise ValueError(f"File {pred_file} missing required columns: {missing}")
 
-            train_maj_acc = float(metadata.get("metrics", {}).get("majority_baseline_accuracy", 0.5))
+                metadata: Dict[str, Any] = {}
+                if path_exists(meta_file, spark=spark):
+                    metadata = read_json(meta_file, spark=spark)
 
-            y_true = df["label"].to_numpy(dtype=np.int32)
-            p_up = df["p_up"].to_numpy(dtype=np.float64)
-            y_pred = df["prediction"].to_numpy(dtype=np.int32)
+                train_maj_acc = float(metadata.get("metrics", {}).get("majority_baseline_accuracy", 0.5))
 
-            roc_auc = compute_roc_auc(y_true, p_up)
-            pr_auc = compute_pr_auc(y_true, p_up)
-            acc = compute_accuracy(y_true, y_pred)
-            f1 = compute_f1(y_true, y_pred)
-            log_loss = compute_log_loss(y_true, p_up)
-            brier = compute_brier_score(y_true, p_up)
+                y_true = df["label"].to_numpy(dtype=np.int32)
+                p_up = df["p_up"].to_numpy(dtype=np.float64)
+                y_pred = df["prediction"].to_numpy(dtype=np.int32)
 
-            _, oracle_acc = compute_oracle_majority(y_true)
+                roc_auc = compute_roc_auc(y_true, p_up)
+                pr_auc = compute_pr_auc(y_true, p_up)
+                acc = compute_accuracy(y_true, y_pred)
+                f1 = compute_f1(y_true, y_pred)
+                log_loss = compute_log_loss(y_true, p_up)
+                brier = compute_brier_score(y_true, p_up)
 
-            # Block-bootstrap uncertainty
-            boot_res = compute_block_bootstrap_ci(
-                df=df,
-                block_minutes=block_minutes,
-                n_boot=n_boot,
-                seed=seed,
-            )
+                _, oracle_acc = compute_oracle_majority(y_true)
 
-            row_summary = {
-                "horizon": h,
-                "model_name": m,
-                "roc_auc": roc_auc,
-                "auc_ci": boot_res["auc_ci"],
-                "auc_excludes_0_5": boot_res["auc_excludes_0_5"],
-                "pr_auc": pr_auc,
-                "accuracy": acc,
-                "acc_ci": boot_res["acc_ci"],
-                "train_majority_acc": train_maj_acc,
-                "oracle_majority_acc": oracle_acc,
-                "f1": f1,
-                "log_loss": log_loss,
-                "brier_score": brier,
-            }
-            evaluation_summary.append(row_summary)
-
-            # Per-symbol breakdown
-            symbol_breakdown[(h, m)] = evaluate_per_symbol(df)
-
-            # Stability breakdown
-            stability_breakdown[(h, m)] = evaluate_time_slice_stability(df, k=4)
-
-            # Calibration
-            cal_table, ece = compute_calibration(y_true, p_up, n_bins=10)
-            calibration_results[(h, m)] = (cal_table, ece)
-
-            # Backtests with costs across margins
-            for margin_val in margins:
-                bt = run_backtest_strategy(
+                # Block-bootstrap uncertainty
+                boot_res = compute_block_bootstrap_ci(
                     df=df,
-                    horizon_min=h,
-                    margin=margin_val,
-                    fee_bps=fee_bps,
-                    random_reps=n_boot,
-                    random_seed=seed,
+                    block_minutes=block_minutes,
+                    n_boot=n_boot,
+                    seed=seed,
                 )
-                bt["model_name"] = m
-                backtest_results.append(bt)
 
-    # Diagnoses & Feature Importance
-    logreg_60m_diag = diagnose_60m_logreg(models_dir)
-    top_features = extract_top_feature_importance(models_dir, horizons, models, top_k=10)
+                row_summary = {
+                    "horizon": h,
+                    "model_name": m,
+                    "roc_auc": roc_auc,
+                    "auc_ci": boot_res["auc_ci"],
+                    "auc_excludes_0_5": boot_res["auc_excludes_0_5"],
+                    "pr_auc": pr_auc,
+                    "accuracy": acc,
+                    "acc_ci": boot_res["acc_ci"],
+                    "train_majority_acc": train_maj_acc,
+                    "oracle_majority_acc": oracle_acc,
+                    "f1": f1,
+                    "log_loss": log_loss,
+                    "brier_score": brier,
+                }
+                evaluation_summary.append(row_summary)
 
-    # Generate Report
-    report_text = generate_markdown_report(
-        evaluation_summary=evaluation_summary,
-        symbol_breakdown=symbol_breakdown,
-        stability_breakdown=stability_breakdown,
-        calibration_results=calibration_results,
-        backtest_results=backtest_results,
-        logreg_60m_diag=logreg_60m_diag,
-        top_features=top_features,
-        block_minutes=block_minutes,
-        fee_bps=fee_bps,
-        output_path=output_path,
-    )
+                # Per-symbol breakdown
+                symbol_breakdown[(h, m)] = evaluate_per_symbol(df)
 
-    return {
-        "evaluation_summary": evaluation_summary,
-        "symbol_breakdown": symbol_breakdown,
-        "stability_breakdown": stability_breakdown,
-        "calibration_results": calibration_results,
-        "backtest_results": backtest_results,
-        "logreg_60m_diag": logreg_60m_diag,
-        "top_features": top_features,
-        "report_text": report_text,
-    }
+                # Stability breakdown
+                stability_breakdown[(h, m)] = evaluate_time_slice_stability(df, k=4)
+
+                # Calibration
+                cal_table, ece = compute_calibration(y_true, p_up, n_bins=10)
+                calibration_results[(h, m)] = (cal_table, ece)
+
+                # Backtests with costs across margins
+                for margin_val in margins:
+                    bt = run_backtest_strategy(
+                        df=df,
+                        horizon_min=h,
+                        margin=margin_val,
+                        fee_bps=fee_bps,
+                        random_reps=n_boot,
+                        random_seed=seed,
+                    )
+                    bt["model_name"] = m
+                    backtest_results.append(bt)
+
+        # Diagnoses & Feature Importance
+        logreg_60m_diag = diagnose_60m_logreg(models_dir, model_version=model_version, spark=spark)
+        top_features = extract_top_feature_importance(
+            models_dir, horizons, models, top_k=10, model_version=model_version, spark=spark
+        )
+
+        # Generate Report
+        report_text = generate_markdown_report(
+            evaluation_summary=evaluation_summary,
+            symbol_breakdown=symbol_breakdown,
+            stability_breakdown=stability_breakdown,
+            calibration_results=calibration_results,
+            backtest_results=backtest_results,
+            logreg_60m_diag=logreg_60m_diag,
+            top_features=top_features,
+            block_minutes=block_minutes,
+            fee_bps=fee_bps,
+            output_path=output_path,
+            spark=spark,
+        )
+
+        return {
+            "evaluation_summary": evaluation_summary,
+            "symbol_breakdown": symbol_breakdown,
+            "stability_breakdown": stability_breakdown,
+            "calibration_results": calibration_results,
+            "backtest_results": backtest_results,
+            "logreg_60m_diag": logreg_60m_diag,
+            "top_features": top_features,
+            "report_text": report_text,
+        }
+    finally:
+        if created_spark and spark is not None:
+            spark.stop()
 
 
 def main() -> None:
@@ -1222,6 +1277,11 @@ def main() -> None:
         default="docs/ml_evaluation_report.md",
         help="Path for generated markdown evaluation report",
     )
+    parser.add_argument(
+        "--model-version",
+        default=None,
+        help="Optional model version subdirectory under horizon_{h}m/{model}",
+    )
 
     args = parser.parse_args()
 
@@ -1237,6 +1297,7 @@ def main() -> None:
         n_boot=args.n_boot,
         seed=args.seed,
         output_path=args.output,
+        model_version=args.model_version,
     )
 
 

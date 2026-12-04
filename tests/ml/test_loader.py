@@ -358,3 +358,53 @@ class TestLoadKlines:
 
         df = load_klines(spark, min_path)
         assert df.count() == 5
+
+    def test_single_partition_preserves_symbol_via_inferred_base_path(
+        self,
+        spark: SparkSession,
+        tmp_path: Any,
+    ) -> None:
+        """Reading a single symbol=X/kline_date=Y partition must preserve `symbol`."""
+        clean_bars = _make_clean_bars(n_bars=4)
+        part_dir = tmp_path / "klines" / "symbol=BTCUSDT" / "kline_date=2026-12-02"
+        part_dir.mkdir(parents=True)
+        # Write without `symbol` column inside the physical parquet file (Hive partition)
+        records = [
+            {k: r[k] for k in REQUIRED_KLINE_COLUMNS if k != "symbol"}
+            for r in (_to_legacy_record(b) for b in clean_bars)
+        ]
+        schema_no_sym = pa.schema([
+            ("open_time", pa.int64()),
+            ("open", pa.float64()),
+            ("high", pa.float64()),
+            ("low", pa.float64()),
+            ("close", pa.float64()),
+            ("volume", pa.float64()),
+            ("number_of_trades", pa.int64()),
+            ("taker_buy_base_volume", pa.float64()),
+        ])
+        pq.write_table(pa.Table.from_pylist(records, schema=schema_no_sym), str(part_dir / "part-0.parquet"))
+
+        df = load_klines(spark, str(part_dir), log_stats=False, merge_schema=True, skip_dedup=True)
+        assert "symbol" in df.columns
+        assert df.count() == 4
+        assert {r["symbol"] for r in df.select("symbol").collect()} == {"BTCUSDT"}
+
+    def test_skip_dedup_preserves_rows_without_shuffle(
+        self,
+        spark: SparkSession,
+        tmp_path: Any,
+    ) -> None:
+        """skip_dedup=True must skip Window/dropDuplicates shuffle."""
+        clean_bars = _make_clean_bars(n_bars=3)
+        records = [_to_legacy_record(b) for b in clean_bars]
+        records.append(dict(records[0]))  # duplicate row
+        dup_path = str(tmp_path / "dups.parquet")
+        pq.write_table(pa.Table.from_pylist(records, schema=LEGACY_SAMPLE_ARROW_SCHEMA), dup_path)
+
+        df_no_dedup = load_klines(spark, dup_path, log_stats=False, skip_dedup=True)
+        assert "Window" not in df_no_dedup._jdf.queryExecution().simpleString()
+        assert df_no_dedup.count() == 4
+
+        df_dedup = load_klines(spark, dup_path, log_stats=False, skip_dedup=False)
+        assert df_dedup.count() == 3

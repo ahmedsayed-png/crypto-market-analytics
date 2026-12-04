@@ -18,10 +18,18 @@ teammate's unified historical/streaming Parquet schema:
 """
 
 import logging
-from typing import Tuple
+from typing import Optional, Tuple
 
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
+
+try:
+    from spark.apps.spark_schemas import normalize_klines_parquet_df
+except ImportError:
+    try:
+        from spark_schemas import normalize_klines_parquet_df
+    except ImportError:
+        normalize_klines_parquet_df = None
 
 logger = logging.getLogger("crypto_ml_loader")
 
@@ -38,20 +46,40 @@ REQUIRED_KLINE_COLUMNS: Tuple[str, ...] = (
 )
 
 
+def _infer_partition_base_path(path: str) -> Optional[str]:
+    """
+    If `path` points to a Hive-style partition directory (e.g. .../klines/symbol=BTCUSDT/kline_date=2026-12-02),
+    infer the root basePath (.../klines) so Spark preserves partition columns on read.
+    """
+    trimmed = path.rstrip("/")
+    if not trimmed:
+        return None
+    parts = trimmed.split("/")
+    removed = False
+    while len(parts) > 1 and "=" in parts[-1]:
+        parts.pop()
+        removed = True
+    if not removed:
+        return None
+    base = "/".join(parts)
+    return base if base else None
+
+
 def clean_klines(
     df: DataFrame,
     source_desc: str = "<DataFrame>",
     log_stats: bool = True,
+    skip_dedup: bool = False,
 ) -> DataFrame:
     """
-    Validate, filter, and deduplicate a raw klines DataFrame for ML consumption.
+    Validate, filter, and optionally deduplicate a raw klines DataFrame for ML consumption.
 
     Rules:
       1. Require only REQUIRED_KLINE_COLUMNS (fail loudly if any are missing).
       2. If `interval` exists, keep only `interval == '1m'` and log dropped rows.
       3. If `is_closed` exists, keep only `is_closed == True`.
-      4. Deduplicate on `(symbol, open_time)`, keeping the row with the latest
-         `event_time` / `processed_at` when present.
+      4. Unless `skip_dedup=True`, deduplicate on `(symbol, open_time)`, keeping the
+         row with the latest `event_time` / `processed_at` when present.
 
     Args:
         df: Raw PySpark DataFrame of klines.
@@ -59,6 +87,8 @@ def clean_klines(
         log_stats: If True (default), computes and logs row counts dropped at each
             stage using a single pre-dedup aggregation pass. Set False for lazy
             execution with zero eager Spark actions.
+        skip_dedup: If True, skips `(symbol, open_time)` deduplication shuffle
+            (use for already-cleaned historical lakes).
 
     Returns:
         Cleaned PySpark DataFrame ready for feature engineering and labeling.
@@ -121,51 +151,81 @@ def clean_klines(
     if has_is_closed:
         cleaned = cleaned.filter(F.col("is_closed") == F.lit(True))
 
-    order_cols = []
-    if "event_time" in cleaned.columns:
-        order_cols.append(F.col("event_time").desc_nulls_last())
-    if "processed_at" in cleaned.columns:
-        order_cols.append(F.col("processed_at").desc_nulls_last())
+    if not skip_dedup:
+        order_cols = []
+        if "event_time" in cleaned.columns:
+            order_cols.append(F.col("event_time").desc_nulls_last())
+        if "processed_at" in cleaned.columns:
+            order_cols.append(F.col("processed_at").desc_nulls_last())
 
-    if order_cols:
-        dedup_window = Window.partitionBy("symbol", "open_time").orderBy(*order_cols)
-        cleaned = (
-            cleaned.withColumn("_loader_row_num", F.row_number().over(dedup_window))
-            .filter(F.col("_loader_row_num") == 1)
-            .drop("_loader_row_num")
-        )
-    else:
-        cleaned = cleaned.dropDuplicates(["symbol", "open_time"])
-
-    if log_stats:
-        after_dedup = cleaned.count()
-        dropped_dedup = before_dedup - after_dedup
-        if dropped_dedup > 0:
-            logger.info(
-                "Deduplicated (symbol, open_time) on %s: kept %d rows, dropped %d duplicate rows.",
-                source_desc,
-                after_dedup,
-                dropped_dedup,
+        if order_cols:
+            dedup_window = Window.partitionBy("symbol", "open_time").orderBy(*order_cols)
+            cleaned = (
+                cleaned.withColumn("_loader_row_num", F.row_number().over(dedup_window))
+                .filter(F.col("_loader_row_num") == 1)
+                .drop("_loader_row_num")
             )
+        else:
+            cleaned = cleaned.dropDuplicates(["symbol", "open_time"])
+
+        if log_stats:
+            after_dedup = cleaned.count()
+            dropped_dedup = before_dedup - after_dedup
+            if dropped_dedup > 0:
+                logger.info(
+                    "Deduplicated (symbol, open_time) on %s: kept %d rows, dropped %d duplicate rows.",
+                    source_desc,
+                    after_dedup,
+                    dropped_dedup,
+                )
+    elif log_stats:
+        logger.info("Skipping (symbol, open_time) deduplication on %s (skip_dedup=True).", source_desc)
 
     return cleaned
 
 
-def load_klines(spark: SparkSession, path: str, log_stats: bool = True) -> DataFrame:
+def load_klines(
+    spark: SparkSession,
+    path: str,
+    log_stats: bool = True,
+    base_path: Optional[str] = None,
+    merge_schema: bool = False,
+    skip_dedup: bool = False,
+) -> DataFrame:
     """
     Read a klines Parquet dataset and apply unified ML schema hardening rules.
 
     Args:
         spark: Active SparkSession.
-        path: Local or HDFS path to the klines Parquet dataset.
+        path: Local or HDFS path to the klines Parquet dataset (root or partition path).
         log_stats: If True (default), logs filter/deduplication counts.
+        base_path: Optional Spark Parquet basePath to preserve partition columns.
+            If omitted and `path` ends with Hive partition directories (key=value),
+            basePath is inferred automatically.
+        merge_schema: If True, enables Parquet schema merging and normalizes legacy
+            columns via spark_schemas.normalize_klines_parquet_df when available.
+        skip_dedup: If True, skips `(symbol, open_time)` deduplication shuffle.
 
     Returns:
-        Cleaned PySpark DataFrame containing unique closed 1m klines.
+        Cleaned PySpark DataFrame containing closed 1m klines.
 
     Raises:
         ValueError: If any required kline column is missing.
     """
-    logger.info("Reading klines Parquet from: %s", path)
-    raw_df = spark.read.parquet(path)
-    return clean_klines(raw_df, source_desc=path, log_stats=log_stats)
+    effective_base_path = base_path or _infer_partition_base_path(path)
+    logger.info(
+        "Reading klines Parquet from: %s (basePath=%s, mergeSchema=%s, skip_dedup=%s)",
+        path,
+        effective_base_path,
+        merge_schema,
+        skip_dedup,
+    )
+    reader = spark.read.format("parquet")
+    if merge_schema:
+        reader = reader.option("mergeSchema", "true")
+    if effective_base_path:
+        reader = reader.option("basePath", effective_base_path)
+    raw_df = reader.load(path)
+    if merge_schema and normalize_klines_parquet_df is not None and "close_time" in raw_df.columns:
+        raw_df = normalize_klines_parquet_df(raw_df)
+    return clean_klines(raw_df, source_desc=path, log_stats=log_stats, skip_dedup=skip_dedup)

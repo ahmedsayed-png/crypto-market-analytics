@@ -21,13 +21,19 @@ from pyspark.sql import DataFrame, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, IntegerType
 
-# Ensure repo root is available for imports
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
+# Ensure repo root and spark/apps dir are available (supports both repo and Docker /opt/spark-apps)
+APPS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+REPO_ROOT = os.path.abspath(os.path.join(APPS_DIR, "..", ".."))
+for _p in (REPO_ROOT, APPS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from spark.apps.ml.loader import load_klines
-from spark.apps.ml.spark_session import get_spark_session
+try:
+    from spark.apps.ml.loader import load_klines
+    from spark.apps.ml.spark_session import get_spark_session
+except ImportError:
+    from ml.loader import load_klines
+    from ml.spark_session import get_spark_session
 
 logger = logging.getLogger("crypto_ml_labels")
 
