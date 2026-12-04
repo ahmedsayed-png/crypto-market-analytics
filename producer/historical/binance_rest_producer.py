@@ -61,7 +61,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from config import CONFIG
 from kafka_client import get_kafka_producer
-from schema import generate_kline_key, normalise_rest_kline, validate_kline_dict
+from schema import (
+    generate_kline_key,
+    normalise_rest_kline,
+    normalise_rest_order_book,
+    normalise_rest_ticker,
+    normalise_rest_trade,
+    validate_kline_dict,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -128,6 +135,8 @@ class BinanceRestClient:
         self._session.headers.update(headers)
         self._base_url = CONFIG.binance.base_url
         self._pause = CONFIG.binance.rate_limit_pause_seconds
+        self.request_count = 0
+        self.retry_count = 0
 
     @retry(
         stop=stop_after_attempt(5),
@@ -136,10 +145,18 @@ class BinanceRestClient:
     )
     def _get(self, endpoint: str, params: Dict[str, Any]) -> Any:
         url = f"{self._base_url}{endpoint}"
+        self.request_count += 1
         response = self._session.get(url, params=params, timeout=15)
-        
+
+        # Proactive rate-limit protection using Binance weight header
+        used_weight = response.headers.get("X-MBX-USED-WEIGHT-1M")
+        if used_weight and used_weight.isdigit() and int(used_weight) >= 1000:
+            logger.warning("Binance 1m weight high (%s/1200). Pausing 5s...", used_weight)
+            time.sleep(5)
+
         # Check rate-limit response codes
         if response.status_code in (418, 429):
+            self.retry_count += 1
             retry_after = int(response.headers.get("Retry-After", "10"))
             logger.warning(
                 "Binance rate limit triggered (HTTP %d). Sleeping for %d seconds...",
@@ -241,57 +258,20 @@ def kline_time_windows(
 # Normalisation helpers
 # ---------------------------------------------------------------------------
 
-def _base_metadata(symbol: str, data_source: str = "historical") -> Dict:
-    return {
-        "symbol": symbol.strip().upper(),
-        "source": data_source,
-        "data_source": data_source,
-        "ingested_at": datetime.now(tz=timezone.utc).isoformat(),
-    }
-
-
 def normalise_kline(raw: List, symbol: str, interval: str = "1m") -> Dict:
     return normalise_rest_kline(raw, symbol, interval=interval)
 
 
 def normalise_trade(raw: Dict, symbol: str) -> Dict:
-    return {
-        **_base_metadata(symbol),
-        "trade_id": raw["id"],
-        "price": float(raw["price"]),
-        "quantity": float(raw["qty"]),
-        "quote_quantity": float(raw["quoteQty"]),
-        "trade_time": raw["time"],
-        "is_buyer_maker": raw["isBuyerMaker"],
-    }
+    return normalise_rest_trade(raw, symbol)
 
 
 def normalise_order_book(raw: Dict, symbol: str) -> Dict:
-    return {
-        **_base_metadata(symbol),
-        "last_update_id": raw["lastUpdateId"],
-        "bids": [[float(p), float(q)] for p, q in raw["bids"]],
-        "asks": [[float(p), float(q)] for p, q in raw["asks"]],
-        "levels": len(raw["bids"]),
-    }
+    return normalise_rest_order_book(raw, symbol)
 
 
 def normalise_ticker(raw: Dict, symbol: str) -> Dict:
-    return {
-        **_base_metadata(symbol),
-        "price_change": float(raw["priceChange"]),
-        "price_change_pct": float(raw["priceChangePercent"]),
-        "weighted_avg_price": float(raw["weightedAvgPrice"]),
-        "open_price": float(raw["openPrice"]),
-        "high_price": float(raw["highPrice"]),
-        "low_price": float(raw["lowPrice"]),
-        "last_price": float(raw["lastPrice"]),
-        "volume": float(raw["volume"]),
-        "quote_volume": float(raw["quoteVolume"]),
-        "open_time": raw["openTime"],
-        "close_time": raw["closeTime"],
-        "count": int(raw["count"]),
-    }
+    return normalise_rest_ticker(raw, symbol)
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +323,8 @@ def ingest_klines(
             limit=cfg.klines_per_request,
         )
         if not raw_klines:
-            break
+            batches_processed += 1
+            continue
 
         for raw in raw_klines:
             msg = normalise_kline(raw, symbol, interval=interval)
@@ -364,7 +345,9 @@ def ingest_klines(
             logger.info("[%s] Reached maximum requested batches (%d), stopping symbol ingestion.", symbol, max_batches)
             break
 
-    logger.info("[%s] Kline ingestion complete — %d records across %d batch(es)", symbol, total_sent, batches_processed)
+    producer.flush()
+    logger.info("[%s] Kline ingestion complete — %d records across %d batch(es) (API requests=%d, retries=%d)",
+                symbol, total_sent, batches_processed, client.request_count, client.retry_count)
     return total_sent
 
 

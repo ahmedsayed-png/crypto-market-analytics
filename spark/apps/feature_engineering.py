@@ -23,6 +23,8 @@ import sys
 from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 
+from spark_schemas import read_klines_parquet
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
@@ -44,7 +46,7 @@ def run_feature_pipeline(args: argparse.Namespace) -> None:
         logger.info("Reading input Parquet lake from: %s", input_path)
 
         try:
-            df = spark.read.parquet(input_path)
+            df = read_klines_parquet(spark, input_path)
         except Exception as e:
             logger.warning("No data found at input path '%s' (%s). Exiting pipeline.", input_path, e)
             return

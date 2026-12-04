@@ -89,8 +89,8 @@ services:
     depends_on: [spark-master]
     environment:
       - SPARK_MASTER=spark://spark-master:7077
-      - SPARK_WORKER_MEMORY=3G
-      - SPARK_WORKER_CORES=2
+      - SPARK_WORKER_MEMORY=6G
+      - SPARK_WORKER_CORES=6
     ports:
       - "${SPARK_WORKER_UI_PORT}:8081"
     volumes:
@@ -101,6 +101,10 @@ services:
   # Persistent Spark Structured Streaming Service
   # -------------------------------------------------------------------------
   spark-streaming:
+    build:
+      context: ./airflow/docker
+      args:
+        AIRFLOW_BASE_IMAGE: ${AIRFLOW_BASE_IMAGE}
     image: crypto-airflow:local
     container_name: spark-streaming
     hostname: spark-streaming
@@ -111,10 +115,12 @@ services:
       spark-worker:
         condition: service_started
       kafka:
-        condition: service_started
+        condition: service_healthy
       namenode:
         condition: service_healthy
       datanode:
+        condition: service_healthy
+      postgres-dw:
         condition: service_healthy
     environment:
       - SPARK_MASTER=spark://spark-master:7077
@@ -125,7 +131,7 @@ services:
       - HDFS_STREAMING_CHECKPOINT=/data/crypto/checkpoints/streaming_klines_continuous
       - STREAMING_TRIGGER_INTERVAL=${STREAMING_TRIGGER_INTERVAL:-10 seconds}
       - STREAMING_STARTING_OFFSETS=${STREAMING_STARTING_OFFSETS:-latest}
-      - ENABLE_POSTGRES_STREAMING_SINK=${ENABLE_POSTGRES_STREAMING_SINK:-false}
+      - ENABLE_POSTGRES_STREAMING_SINK=${ENABLE_POSTGRES_STREAMING_SINK:-true}
       - POSTGRES_DW_HOST=postgres-dw
       - POSTGRES_DW_PORT=5432
       - POSTGRES_DW_DB=crypto_dw
@@ -137,6 +143,150 @@ services:
     entrypoint: ["/bin/bash", "/opt/spark/run_streaming.sh"]
     ports:
       - "${SPARK_STREAMING_UI_PORT:-4040}:4040"
+    volumes:
+      - ./spark/apps:/opt/spark-apps:ro
+      - ./spark/run_streaming.sh:/opt/spark/run_streaming.sh:ro
+      - ivy_cache:/home/airflow/.ivy2
+    networks: [crypto-net]
+
+  spark-streaming-trades:
+    image: crypto-airflow:local
+    container_name: spark-streaming-trades
+    hostname: spark-streaming-trades
+    restart: unless-stopped
+    depends_on:
+      spark-master:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      namenode:
+        condition: service_healthy
+      datanode:
+        condition: service_healthy
+      postgres-dw:
+        condition: service_healthy
+    environment:
+      - SPARK_APP_NAME=CryptoTradesStreamingJob
+      - STREAMING_APP=/opt/spark-apps/trades_streaming.py
+      - SPARK_MASTER=spark://spark-master:7077
+      - SPARK_TOTAL_EXECUTOR_CORES=1
+      - SPARK_EXECUTOR_MEMORY=768m
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - KAFKA_TOPIC_STREAMING=${KAFKA_TOPIC_TRADES:-market_trades}
+      - HDFS_NAMENODE=${HDFS_NAMENODE:-hdfs://namenode:9000}
+      - HDFS_STREAMING_OUTPUT=/data/crypto/streaming/trades
+      - HDFS_STREAMING_CHECKPOINT=/data/crypto/checkpoints/streaming_trades
+      - STREAMING_TRIGGER_INTERVAL=${STREAMING_TRIGGER_INTERVAL:-10 seconds}
+      - STREAMING_STARTING_OFFSETS=${STREAMING_STARTING_OFFSETS:-latest}
+      - ENABLE_POSTGRES_STREAMING_SINK=${ENABLE_POSTGRES_STREAMING_SINK:-true}
+      - POSTGRES_DW_HOST=postgres-dw
+      - POSTGRES_DW_PORT=5432
+      - POSTGRES_DW_DB=crypto_dw
+      - POSTGRES_DW_USER=crypto_admin
+      - POSTGRES_DW_PASSWORD=${POSTGRES_DW_PASSWORD:-crypto_secure_password_123}
+      - SPARK_DRIVER_HOST=spark-streaming-trades
+      - SPARK_DRIVER_PORT=7080
+      - SPARK_BLOCK_MANAGER_PORT=7081
+      - SPARK_UI_PORT=4041
+    entrypoint: ["/bin/bash", "/opt/spark/run_streaming.sh"]
+    volumes:
+      - ./spark/apps:/opt/spark-apps:ro
+      - ./spark/run_streaming.sh:/opt/spark/run_streaming.sh:ro
+      - ivy_cache:/home/airflow/.ivy2
+    networks: [crypto-net]
+
+  spark-streaming-orderbook:
+    image: crypto-airflow:local
+    container_name: spark-streaming-orderbook
+    hostname: spark-streaming-orderbook
+    restart: unless-stopped
+    depends_on:
+      spark-master:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      namenode:
+        condition: service_healthy
+      datanode:
+        condition: service_healthy
+      postgres-dw:
+        condition: service_healthy
+    environment:
+      - SPARK_APP_NAME=CryptoOrderBookStreamingJob
+      - STREAMING_APP=/opt/spark-apps/order_book_streaming.py
+      - SPARK_MASTER=spark://spark-master:7077
+      - SPARK_TOTAL_EXECUTOR_CORES=1
+      - SPARK_EXECUTOR_MEMORY=768m
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - KAFKA_TOPIC_STREAMING=${KAFKA_TOPIC_ORDER_BOOK:-order_book_events}
+      - HDFS_NAMENODE=${HDFS_NAMENODE:-hdfs://namenode:9000}
+      - HDFS_STREAMING_OUTPUT=/data/crypto/streaming/order_book
+      - HDFS_STREAMING_CHECKPOINT=/data/crypto/checkpoints/streaming_order_book
+      - STREAMING_TRIGGER_INTERVAL=${STREAMING_TRIGGER_INTERVAL:-10 seconds}
+      - STREAMING_STARTING_OFFSETS=${STREAMING_STARTING_OFFSETS:-latest}
+      - ENABLE_POSTGRES_STREAMING_SINK=${ENABLE_POSTGRES_STREAMING_SINK:-true}
+      - POSTGRES_DW_HOST=postgres-dw
+      - POSTGRES_DW_PORT=5432
+      - POSTGRES_DW_DB=crypto_dw
+      - POSTGRES_DW_USER=crypto_admin
+      - POSTGRES_DW_PASSWORD=${POSTGRES_DW_PASSWORD:-crypto_secure_password_123}
+      - SPARK_DRIVER_HOST=spark-streaming-orderbook
+      - SPARK_DRIVER_PORT=7082
+      - SPARK_BLOCK_MANAGER_PORT=7083
+      - SPARK_UI_PORT=4042
+    entrypoint: ["/bin/bash", "/opt/spark/run_streaming.sh"]
+    volumes:
+      - ./spark/apps:/opt/spark-apps:ro
+      - ./spark/run_streaming.sh:/opt/spark/run_streaming.sh:ro
+      - ivy_cache:/home/airflow/.ivy2
+    networks: [crypto-net]
+
+  spark-streaming-ticker:
+    image: crypto-airflow:local
+    container_name: spark-streaming-ticker
+    hostname: spark-streaming-ticker
+    restart: unless-stopped
+    depends_on:
+      spark-master:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      namenode:
+        condition: service_healthy
+      datanode:
+        condition: service_healthy
+      postgres-dw:
+        condition: service_healthy
+    environment:
+      - SPARK_APP_NAME=CryptoTickerStreamingJob
+      - STREAMING_APP=/opt/spark-apps/ticker_streaming.py
+      - SPARK_MASTER=spark://spark-master:7077
+      - SPARK_TOTAL_EXECUTOR_CORES=1
+      - SPARK_EXECUTOR_MEMORY=768m
+      - KAFKA_BOOTSTRAP=kafka:9092
+      - KAFKA_TOPIC_STREAMING=${KAFKA_TOPIC_TICKER:-ticker_events}
+      - HDFS_NAMENODE=${HDFS_NAMENODE:-hdfs://namenode:9000}
+      - HDFS_STREAMING_OUTPUT=/data/crypto/streaming/ticker
+      - HDFS_STREAMING_CHECKPOINT=/data/crypto/checkpoints/streaming_ticker
+      - STREAMING_TRIGGER_INTERVAL=${STREAMING_TRIGGER_INTERVAL:-10 seconds}
+      - STREAMING_STARTING_OFFSETS=${STREAMING_STARTING_OFFSETS:-latest}
+      - ENABLE_POSTGRES_STREAMING_SINK=${ENABLE_POSTGRES_STREAMING_SINK:-true}
+      - POSTGRES_DW_HOST=postgres-dw
+      - POSTGRES_DW_PORT=5432
+      - POSTGRES_DW_DB=crypto_dw
+      - POSTGRES_DW_USER=crypto_admin
+      - POSTGRES_DW_PASSWORD=${POSTGRES_DW_PASSWORD:-crypto_secure_password_123}
+      - SPARK_DRIVER_HOST=spark-streaming-ticker
+      - SPARK_DRIVER_PORT=7084
+      - SPARK_BLOCK_MANAGER_PORT=7085
+      - SPARK_UI_PORT=4043
+    entrypoint: ["/bin/bash", "/opt/spark/run_streaming.sh"]
     volumes:
       - ./spark/apps:/opt/spark-apps:ro
       - ./spark/run_streaming.sh:/opt/spark/run_streaming.sh:ro
@@ -192,6 +342,12 @@ services:
       - "${KAFKA_EXTERNAL_PORT}:9094"
     volumes:
       - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
     networks: [crypto-net]
 
   kafka-ui:
@@ -264,6 +420,11 @@ services:
       POSTGRES_DB: airflow
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks: [crypto-net]
 
   airflow-init:
@@ -273,13 +434,15 @@ services:
         AIRFLOW_BASE_IMAGE: ${AIRFLOW_BASE_IMAGE}
     image: crypto-airflow:local
     container_name: airflow-init
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
       <<: *airflow-common-env
     entrypoint: >
       bash -c "
       airflow db migrate &&
-      airflow users create --username ${AIRFLOW_ADMIN_USER} --password ${AIRFLOW_ADMIN_PASSWORD} --firstname Admin --lastname User --role Admin --email ${AIRFLOW_ADMIN_EMAIL}
+      (airflow users create --username ${AIRFLOW_ADMIN_USER} --password ${AIRFLOW_ADMIN_PASSWORD} --firstname Admin --lastname User --role Admin --email ${AIRFLOW_ADMIN_EMAIL} || true)
       "
     volumes:
       - ./airflow/dags:/opt/airflow/dags
@@ -353,6 +516,11 @@ services:
     volumes:
       - postgres_dw_data:/var/lib/postgresql/data
       - ./postgres-dw/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_DW_USER} -d ${POSTGRES_DW_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks: [crypto-net]
 
   # -------------------------------------------------------------------------

@@ -26,14 +26,13 @@ from typing import Optional
 from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.streaming import StreamingQuery
-from pyspark.sql.types import (
-    BooleanType,
-    DoubleType,
-    LongType,
-    StringType,
-    StructField,
-    StructType,
-    TimestampType,
+from pyspark.sql.types import TimestampType
+
+from spark_schemas import (
+    CANONICAL_KLINE_SPARK_SCHEMA,
+    KLINE_PARQUET_COLUMNS,
+    get_kline_rejection_reason_expr,
+    get_kline_validity_expr,
 )
 
 logging.basicConfig(
@@ -41,30 +40,6 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
 )
 logger = logging.getLogger("spark_streaming_processing")
-
-# Canonical Unified Kline schema
-CANONICAL_KLINE_SPARK_SCHEMA = StructType([
-    StructField("symbol", StringType(), True),
-    StructField("interval", StringType(), True),
-    StructField("open_time", LongType(), True),
-    StructField("close_time", LongType(), True),
-    StructField("open", DoubleType(), True),
-    StructField("high", DoubleType(), True),
-    StructField("low", DoubleType(), True),
-    StructField("close", DoubleType(), True),
-    StructField("volume", DoubleType(), True),
-    StructField("quote_volume", DoubleType(), True),
-    StructField("quote_asset_volume", DoubleType(), True),
-    StructField("number_of_trades", LongType(), True),
-    StructField("taker_buy_volume", DoubleType(), True),
-    StructField("taker_buy_base_volume", DoubleType(), True),
-    StructField("taker_buy_quote_volume", DoubleType(), True),
-    StructField("is_closed", BooleanType(), True),
-    StructField("event_time", LongType(), True),
-    StructField("source", StringType(), True),
-    StructField("data_source", StringType(), True),
-    StructField("ingested_at", StringType(), True),
-])
 
 
 def build_spark_session(app_name: str, master: Optional[str] = None) -> SparkSession:
@@ -116,47 +91,9 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
             F.from_json(F.col("value").cast("string"), CANONICAL_KLINE_SPARK_SCHEMA).alias("kline"),
         )
 
-        # 3. Comprehensive Data Quality and Validation Rules
-        is_valid = (
-            F.col("kline.symbol").isNotNull()
-            & (F.length(F.trim(F.col("kline.symbol"))) > 0)
-            & F.col("kline.open_time").isNotNull()
-            & (F.col("kline.open_time") > 0)
-            & F.col("kline.close_time").isNotNull()
-            & (F.col("kline.close_time") >= F.col("kline.open_time"))
-            & F.col("kline.open").isNotNull()
-            & (F.col("kline.open") > 0)
-            & F.col("kline.high").isNotNull()
-            & (F.col("kline.high") >= F.col("kline.low"))
-            & (F.col("kline.high") >= F.col("kline.open"))
-            & (F.col("kline.high") >= F.col("kline.close"))
-            & F.col("kline.low").isNotNull()
-            & (F.col("kline.low") <= F.col("kline.open"))
-            & (F.col("kline.low") <= F.col("kline.close"))
-            & (F.col("kline.low") > 0)
-            & F.col("kline.close").isNotNull()
-            & (F.col("kline.close") > 0)
-            & F.col("kline.volume").isNotNull()
-            & (F.col("kline.volume") >= 0)
-            & F.col("kline.quote_volume").isNotNull()
-            & (F.col("kline.quote_volume") >= 0)
-            & F.col("kline.number_of_trades").isNotNull()
-            & (F.col("kline.number_of_trades") >= 0)
-        )
-
-        # Derive rejection reason for quarantined records
-        rejection_reason = (
-            F.when(F.col("kline.symbol").isNull(), F.lit("MISSING_SYMBOL"))
-            .when(F.col("kline.open_time").isNull() | (F.col("kline.open_time") <= 0), F.lit("INVALID_OPEN_TIME"))
-            .when(F.col("kline.close_time") < F.col("kline.open_time"), F.lit("CLOSE_TIME_BEFORE_OPEN_TIME"))
-            .when(F.col("kline.open").isNull() | (F.col("kline.open") <= 0), F.lit("NON_POSITIVE_OPEN_PRICE"))
-            .when(F.col("kline.high") < F.col("kline.low"), F.lit("HIGH_LESS_THAN_LOW"))
-            .when((F.col("kline.high") < F.col("kline.open")) | (F.col("kline.high") < F.col("kline.close")), F.lit("HIGH_BOUND_VIOLATION"))
-            .when((F.col("kline.low") > F.col("kline.open")) | (F.col("kline.low") > F.col("kline.close")), F.lit("LOW_BOUND_VIOLATION"))
-            .when(F.col("kline.volume") < 0, F.lit("NEGATIVE_VOLUME"))
-            .when(F.col("kline").isNull(), F.lit("MALFORMED_JSON_PAYLOAD"))
-            .otherwise(F.lit("GENERAL_VALIDATION_FAILURE"))
-        )
+        # 3. Unified Data Quality and Validation Rules (shared with historical_processing.py)
+        is_valid = get_kline_validity_expr("kline")
+        rejection_reason = get_kline_rejection_reason_expr("kline")
 
         df_validated = df_parsed.select(
             F.col("kafka_key"),
@@ -186,7 +123,8 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
             F.col("kline.taker_buy_quote_volume"),
             F.coalesce(F.col("kline.is_closed"), F.lit(False)).alias("is_closed"),
             F.coalesce(F.col("kline.event_time"), F.col("kline.close_time")).alias("event_time"),
-            F.lit("realtime").alias("data_source"),
+            F.coalesce(F.col("kline.source"), F.col("kline.data_source"), F.lit("realtime")).alias("source"),
+            F.coalesce(F.col("kline.data_source"), F.col("kline.source"), F.lit("realtime")).alias("data_source"),
             F.current_timestamp().alias("processed_at"),
             F.to_date((F.col("kline.open_time") / 1000.0).cast(TimestampType())).alias("kline_date"),
         )
@@ -263,12 +201,7 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
 
             # 3. Write Finalized Candles to HDFS Parquet Lake
             # Output fields matching analytical schema
-            kline_columns = [
-                "symbol", "interval", "open_time", "open_time_dt", "open", "high", "low", "close",
-                "volume", "close_time", "close_time_dt", "quote_volume", "quote_asset_volume",
-                "number_of_trades", "taker_buy_volume", "taker_buy_base_volume", "taker_buy_quote_volume",
-                "is_closed", "event_time", "data_source", "processed_at", "kline_date"
-            ]
+            kline_columns = KLINE_PARQUET_COLUMNS
 
             hdfs_written = 0
             if finalized_count > 0:
@@ -307,19 +240,30 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
                     "low",
                     "close",
                     "volume",
-                    F.col("quote_volume"),
-                    "number_of_trades",
-                    F.col("taker_buy_volume"),
-                    "taker_buy_quote_volume",
+                    F.coalesce(F.col("quote_volume"), F.lit(0.0)).alias("quote_volume"),
+                    F.coalesce(F.col("number_of_trades"), F.lit(0)).alias("number_of_trades"),
+                    F.coalesce(F.col("taker_buy_volume"), F.lit(0.0)).alias("taker_buy_volume"),
+                    F.coalesce(F.col("taker_buy_quote_volume"), F.lit(0.0)).alias("taker_buy_quote_volume"),
                     "processed_at",
                 )
 
                 try:
-                    # Idempotent anti-join against existing keys to avoid primary key collisions
+                    # Bounded idempotent anti-join against existing keys in the batch time window
+                    time_bounds = pg_batch.agg(
+                        F.min("open_time").alias("min_t"),
+                        F.max("open_time").alias("max_t"),
+                    ).first()
+                    min_t_str = time_bounds["min_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
+                    max_t_str = time_bounds["max_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
+                    bounded_query = (
+                        f"(SELECT open_time, symbol FROM {pg_table} "
+                        f"WHERE open_time >= TIMESTAMP '{min_t_str}' "
+                        f"AND open_time <= TIMESTAMP '{max_t_str}') AS existing_keys"
+                    )
                     existing_keys_df = (
                         batch_df.sparkSession.read.format("jdbc")
                         .option("url", pg_url)
-                        .option("dbtable", f"(SELECT open_time, symbol FROM {pg_table}) AS existing_keys")
+                        .option("dbtable", bounded_query)
                         .option("user", args.postgres_user)
                         .option("password", args.postgres_password)
                         .option("driver", "org.postgresql.Driver")

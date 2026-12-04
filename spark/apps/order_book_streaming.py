@@ -21,34 +21,14 @@ from typing import Optional
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
-from pyspark.sql.types import (
-    ArrayType,
-    DoubleType,
-    IntegerType,
-    LongType,
-    StringType,
-    StructField,
-    StructType,
-    TimestampType,
-)
+
+from spark_schemas import ORDER_BOOK_SPARK_SCHEMA
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
 )
 logger = logging.getLogger("spark_order_book_streaming")
-
-ORDER_BOOK_SPARK_SCHEMA = StructType([
-    StructField("symbol", StringType(), True),
-    StructField("source", StringType(), True),
-    StructField("data_source", StringType(), True),
-    StructField("received_at", StringType(), True),
-    StructField("ingested_at", StringType(), True),
-    StructField("last_update_id", LongType(), True),
-    StructField("levels", IntegerType(), True),
-    StructField("bids", ArrayType(ArrayType(DoubleType())), True),
-    StructField("asks", ArrayType(ArrayType(DoubleType())), True),
-])
 
 
 def build_spark_session(app_name: str, master: Optional[str] = None) -> SparkSession:
@@ -108,6 +88,7 @@ def run_order_book_pipeline(args: argparse.Namespace) -> None:
             ((F.col("book.asks")[0][0] + F.col("book.bids")[0][0]) / 2.0).alias("mid_price"),
             F.col("book.bids"),
             F.col("book.asks"),
+            F.coalesce(F.col("book.source"), F.col("book.data_source"), F.lit("realtime")).alias("source"),
             F.coalesce(F.col("kafka_timestamp"), F.current_timestamp()).alias("event_time_dt"),
             F.current_timestamp().alias("processed_at"),
             F.to_date(F.coalesce(F.col("kafka_timestamp"), F.current_timestamp())).alias("event_date"),
@@ -130,9 +111,63 @@ def run_order_book_pipeline(args: argparse.Namespace) -> None:
                 .partitionBy("symbol", "event_date")
                 .save(hdfs_sink)
             )
+
+            pg_written = 0
+            if args.enable_postgres and deduped_count > 0:
+                pg_url = f"jdbc:postgresql://{args.postgres_host}:{args.postgres_port}/{args.postgres_db}"
+                pg_table = "fact_order_book_snapshots"
+                pg_batch = deduped.select(
+                    "symbol",
+                    "last_update_id",
+                    "levels",
+                    "best_bid_price",
+                    "best_bid_qty",
+                    "best_ask_price",
+                    "best_ask_qty",
+                    "bid_ask_spread",
+                    "mid_price",
+                    F.col("event_time_dt").alias("event_time"),
+                    "processed_at",
+                )
+                time_bounds = pg_batch.agg(
+                    F.min("event_time").alias("min_t"),
+                    F.max("event_time").alias("max_t"),
+                ).first()
+                min_t_str = time_bounds["min_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
+                max_t_str = time_bounds["max_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
+                bounded_query = (
+                    f"(SELECT symbol, last_update_id FROM {pg_table} "
+                    f"WHERE event_time >= TIMESTAMP '{min_t_str}' "
+                    f"AND event_time <= TIMESTAMP '{max_t_str}') AS existing_keys"
+                )
+                existing_keys_df = (
+                    batch_df.sparkSession.read.format("jdbc")
+                    .option("url", pg_url)
+                    .option("dbtable", bounded_query)
+                    .option("user", args.postgres_user)
+                    .option("password", args.postgres_password)
+                    .option("driver", "org.postgresql.Driver")
+                    .load()
+                )
+                df_to_insert = pg_batch.join(existing_keys_df, on=["symbol", "last_update_id"], how="left_anti")
+                to_insert_count = df_to_insert.count()
+                if to_insert_count > 0:
+                    (
+                        df_to_insert.write
+                        .format("jdbc")
+                        .option("url", pg_url)
+                        .option("dbtable", pg_table)
+                        .option("user", args.postgres_user)
+                        .option("password", args.postgres_password)
+                        .option("driver", "org.postgresql.Driver")
+                        .mode("append")
+                        .save()
+                    )
+                    pg_written = to_insert_count
+
             elapsed = time.time() - t0
-            logger.info("[OrderBook Batch #%d in %.2fs] Input: %d | Deduped & Written: %d to %s",
-                        batch_id, elapsed, count, deduped_count, hdfs_sink)
+            logger.info("[OrderBook Batch #%d in %.2fs] Input: %d | Deduped & HDFS: %d | PostgreSQL: %d",
+                        batch_id, elapsed, count, deduped_count, pg_written)
 
         writer = (
             df_watermarked.writeStream
@@ -171,6 +206,16 @@ def parse_args():
     parser.add_argument("--trigger-interval", default="10 seconds")
     parser.add_argument("--smoke-test", action="store_true", default=False)
     parser.add_argument("--timeout-seconds", type=int, default=None)
+    parser.add_argument("--postgres-host", default=os.environ.get("POSTGRES_DW_HOST", "postgres-dw"))
+    parser.add_argument("--postgres-port", default=os.environ.get("POSTGRES_DW_PORT", "5432"))
+    parser.add_argument("--postgres-db", default=os.environ.get("POSTGRES_DW_DB", "crypto_dw"))
+    parser.add_argument("--postgres-user", default=os.environ.get("POSTGRES_DW_USER", "crypto_admin"))
+    parser.add_argument("--postgres-password", default=os.environ.get("POSTGRES_DW_PASSWORD", "crypto_secure_password_123"))
+    parser.add_argument(
+        "--enable-postgres",
+        action="store_true",
+        default=os.environ.get("ENABLE_POSTGRES_STREAMING_SINK", "false").lower() in ("true", "1", "yes"),
+    )
     return parser.parse_args()
 
 

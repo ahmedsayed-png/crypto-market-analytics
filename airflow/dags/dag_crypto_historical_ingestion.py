@@ -85,6 +85,7 @@ with DAG(
     run_rest_ingestion = BashOperator(
         task_id="run_binance_rest_historical_ingestion",
         bash_command=ingest_command,
+        append_env=True,
         env={
             "PYTHONPATH": "/opt/airflow/producer",
             "KAFKA_BOOTSTRAP_SERVERS": os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092"),

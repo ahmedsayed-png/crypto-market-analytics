@@ -19,6 +19,8 @@ import sys
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
+from spark_schemas import read_klines_parquet
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
@@ -39,7 +41,7 @@ def run_analytics(args: argparse.Namespace) -> None:
         logger.info("Reading Parquet data lake from HDFS: %s", hdfs_path)
 
         try:
-            df = spark.read.parquet(hdfs_path)
+            df = read_klines_parquet(spark, hdfs_path)
         except Exception as e:
             logger.warning("No data found at HDFS path '%s' (%s). Exiting analytics.", hdfs_path, e)
             return

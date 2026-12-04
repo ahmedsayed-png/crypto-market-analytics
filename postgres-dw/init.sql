@@ -86,9 +86,12 @@ CREATE TABLE IF NOT EXISTS fact_predictions (
 
 CREATE INDEX IF NOT EXISTS idx_predictions_symbol_time ON fact_predictions (symbol, open_time DESC);
 
--- 5. Fact Table: Real-Time Market Trades (Optional Structured Storage)
+-- 5. Fact Table: Real-Time & Historical Market Trades
 CREATE TABLE IF NOT EXISTS fact_market_trades (
+    trade_type              VARCHAR(10) NOT NULL DEFAULT 'agg', -- 'agg' (WS @aggTrade) or 'raw' (REST /api/v3/trades)
     trade_id                BIGINT NOT NULL,
+    raw_trade_id            BIGINT,
+    aggregate_trade_id      BIGINT,
     symbol                  VARCHAR(20) NOT NULL,
     price                   NUMERIC(18, 8) NOT NULL,
     quantity                NUMERIC(24, 8) NOT NULL,
@@ -96,7 +99,7 @@ CREATE TABLE IF NOT EXISTS fact_market_trades (
     trade_time              TIMESTAMP NOT NULL,
     is_buyer_maker          BOOLEAN NOT NULL,
     processed_at            TIMESTAMP DEFAULT NOW(),
-    PRIMARY KEY (symbol, trade_id)
+    PRIMARY KEY (symbol, trade_type, trade_id)
 );
 CREATE INDEX IF NOT EXISTS idx_trades_time_symbol ON fact_market_trades (trade_time DESC, symbol);
 
@@ -118,6 +121,23 @@ CREATE TABLE IF NOT EXISTS fact_ticker_snapshots (
     PRIMARY KEY (symbol, snapshot_time)
 );
 CREATE INDEX IF NOT EXISTS idx_ticker_time_symbol ON fact_ticker_snapshots (snapshot_time DESC, symbol);
+
+-- 7. Fact Table: Order Book Top-of-Book Snapshots
+CREATE TABLE IF NOT EXISTS fact_order_book_snapshots (
+    symbol                  VARCHAR(20) NOT NULL,
+    last_update_id          BIGINT NOT NULL,
+    levels                  INTEGER,
+    best_bid_price          NUMERIC(18, 8) NOT NULL,
+    best_bid_qty            NUMERIC(24, 8) NOT NULL,
+    best_ask_price          NUMERIC(18, 8) NOT NULL,
+    best_ask_qty            NUMERIC(24, 8) NOT NULL,
+    bid_ask_spread          NUMERIC(18, 8),
+    mid_price               NUMERIC(18, 8),
+    event_time              TIMESTAMP NOT NULL,
+    processed_at            TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (symbol, last_update_id)
+);
+CREATE INDEX IF NOT EXISTS idx_order_book_time_symbol ON fact_order_book_snapshots (event_time DESC, symbol);
 
 -- ------------------------------------------------------------------------------
 -- Analytical Views for Apache Superset Dashboards

@@ -95,7 +95,7 @@ def check_hdfs_lake_structure():
             assert "historical" in dirs or "checkpoints" in dirs, "Expected /data/crypto subdirectories not found!"
             print("✓ HDFS data lake directories are verified accessible.")
     except Exception as e:
-        print(f"HDFS directory check notice: {e}")
+        raise RuntimeError(f"HDFS directory check failed: {e}") from e
 
 
 def check_streaming_pipeline_health():
@@ -115,7 +115,7 @@ def check_streaming_pipeline_health():
             assert len(symbols) > 0, "No streaming partitions found in /data/crypto/streaming/klines!"
             print("✓ Real-time streaming Parquet partitions verified in HDFS.")
     except Exception as e:
-        print(f"Streaming HDFS partition notice: {e}")
+        raise RuntimeError(f"Streaming HDFS partition check failed: {e}") from e
 
     # 2. Verify continuous streaming checkpoint directory
     cp_url = "http://namenode:9870/webhdfs/v1/data/crypto/checkpoints/streaming_klines_continuous?op=LISTSTATUS"
@@ -128,7 +128,7 @@ def check_streaming_pipeline_health():
             print(f"Continuous streaming checkpoint subdirectories: {subdirs}")
             print("✓ Continuous streaming checkpoint verified active on HDFS.")
     except Exception as e:
-        print(f"Streaming checkpoint verification notice: {e}")
+        raise RuntimeError(f"Streaming checkpoint verification failed: {e}") from e
 
 
 with DAG(

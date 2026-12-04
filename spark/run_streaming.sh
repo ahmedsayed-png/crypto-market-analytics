@@ -79,6 +79,8 @@ STREAMING_APP="${STREAMING_APP:-/opt/spark-apps/streaming_processing.py}"
 # 3. Launch PySpark Structured Streaming Job
 exec spark-submit \
     --master "${SPARK_MASTER_URL}" \
+    --total-executor-cores "${SPARK_TOTAL_EXECUTOR_CORES:-1}" \
+    --executor-memory "${SPARK_EXECUTOR_MEMORY:-768m}" \
     --conf spark.jars.ivy=/tmp/.ivy2 \
     --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.3.0,org.postgresql:postgresql:42.5.4 \
     --conf spark.sql.session.timeZone=UTC \
@@ -86,9 +88,9 @@ exec spark-submit \
     --conf spark.driver.bindAddress=0.0.0.0 \
     --conf spark.driver.port="${SPARK_DRIVER_PORT:-7078}" \
     --conf spark.blockManager.port="${SPARK_BLOCK_MANAGER_PORT:-7079}" \
-    --conf spark.ui.port=4040 \
+    --conf spark.ui.port="${SPARK_UI_PORT:-4040}" \
     "${STREAMING_APP}" \
-        --app-name "CryptoStreamingJob" \
+        --app-name "${SPARK_APP_NAME:-CryptoStreamingJob}" \
         --kafka-bootstrap "${KAFKA_BOOTSTRAP_SERVERS}" \
         --kafka-topic "${KAFKA_TOPIC}" \
         --starting-offsets "${STARTING_OFFSETS}" \

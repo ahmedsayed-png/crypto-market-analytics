@@ -64,7 +64,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from config import CONFIG
 from kafka_client import get_kafka_producer
-from schema import generate_kline_key, normalise_ws_kline, validate_kline_dict
+from schema import (
+    generate_kline_key,
+    normalise_ws_agg_trade,
+    normalise_ws_kline,
+    normalise_ws_order_book,
+    normalise_ws_ticker,
+    validate_kline_dict,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -91,29 +98,9 @@ signal.signal(signal.SIGTERM, _handle_signal)
 # Normalisation helpers
 # ---------------------------------------------------------------------------
 
-def _base_metadata(symbol: str) -> Dict:
-    return {
-        "symbol": symbol.strip().upper(),
-        "source": CONFIG.streaming.data_source,  # "realtime"
-        "data_source": CONFIG.streaming.data_source,
-        "received_at": datetime.now(tz=timezone.utc).isoformat(),
-        "ingested_at": datetime.now(tz=timezone.utc).isoformat(),
-    }
-
-
 def normalise_agg_trade(data: Dict) -> Optional[Dict]:
     """@aggTrade stream -> market_trades topic."""
-    symbol = data.get("s", "")
-    return {
-        **_base_metadata(symbol),
-        "aggregate_trade_id": data.get("a"),
-        "price": float(data.get("p", 0)),
-        "quantity": float(data.get("q", 0)),
-        "first_trade_id": data.get("f"),
-        "last_trade_id": data.get("l"),
-        "trade_time": data.get("T"),
-        "is_buyer_maker": data.get("m"),
-    }
+    return normalise_ws_agg_trade(data)
 
 
 def normalise_kline(data: Dict, default_interval: str = "1m") -> Optional[Dict]:
@@ -123,33 +110,12 @@ def normalise_kline(data: Dict, default_interval: str = "1m") -> Optional[Dict]:
 
 def normalise_depth(data: Dict, symbol: str) -> Optional[Dict]:
     """@depth<levels> stream -> order_book_events topic."""
-    return {
-        **_base_metadata(symbol),
-        "last_update_id": data.get("lastUpdateId"),
-        "bids": [[float(p), float(q)] for p, q in data.get("bids", [])],
-        "asks": [[float(p), float(q)] for p, q in data.get("asks", [])],
-        "levels": len(data.get("bids", [])),
-    }
+    return normalise_ws_order_book(data, symbol)
 
 
 def normalise_ticker(data: Dict) -> Optional[Dict]:
     """@ticker stream -> ticker_events topic."""
-    symbol = data.get("s", "")
-    return {
-        **_base_metadata(symbol),
-        "price_change": float(data.get("p", 0)),
-        "price_change_pct": float(data.get("P", 0)),
-        "weighted_avg_price": float(data.get("w", 0)),
-        "open_price": float(data.get("o", 0)),
-        "high_price": float(data.get("h", 0)),
-        "low_price": float(data.get("l", 0)),
-        "last_price": float(data.get("c", 0)),
-        "volume": float(data.get("v", 0)),
-        "quote_volume": float(data.get("q", 0)),
-        "open_time": data.get("O"),
-        "close_time": data.get("C"),
-        "count": int(data.get("n", 0)),
-    }
+    return normalise_ws_ticker(data)
 
 
 # ---------------------------------------------------------------------------
@@ -309,28 +275,40 @@ class BinanceWebSocketProducer:
 
     # ------------------------------------------------------------------
 
-    @retry(
-        stop=stop_after_attempt(CONFIG.streaming.max_reconnect_attempts),
-        wait=wait_exponential(multiplier=1, min=2, max=30),
-        reraise=True,
-    )
     def _connect_and_run(self) -> None:
-        if _shutdown_event.is_set():
-            return
+        backoff = 2.0
+        max_backoff = 60.0
+        attempt = 0
 
-        self._ws = websocket.WebSocketApp(
-            self._url,
-            on_open=self._on_open,
-            on_message=self._on_message,
-            on_error=self._on_error,
-            on_close=self._on_close,
-        )
-        self._ws.run_forever(
-            ping_interval=CONFIG.streaming.ping_interval,
-            ping_timeout=10,
-        )
-        if not _shutdown_event.is_set():
-            raise ConnectionError("WebSocket disconnected — triggering reconnect with exponential backoff")
+        while not _shutdown_event.is_set():
+            attempt += 1
+            self.connected_at = None
+            self._ws = websocket.WebSocketApp(
+                self._url,
+                on_open=self._on_open,
+                on_message=self._on_message,
+                on_error=self._on_error,
+                on_close=self._on_close,
+            )
+            self._ws.run_forever(
+                ping_interval=CONFIG.streaming.ping_interval,
+                ping_timeout=10,
+            )
+            if _shutdown_event.is_set():
+                break
+
+            # Reset backoff if the connection was healthy for at least 60 seconds
+            if self.connected_at and (time.time() - self.connected_at) >= 60.0:
+                backoff = 2.0
+                attempt = 0
+
+            logger.warning(
+                "WebSocket disconnected (attempt %d) — reconnecting in %.1fs...",
+                attempt,
+                backoff,
+            )
+            _shutdown_event.wait(timeout=backoff)
+            backoff = min(backoff * 2.0, max_backoff)
 
     def run(self) -> None:
         """Start the WebSocket consumer loop (blocking until shutdown)."""

@@ -79,6 +79,7 @@ with DAG(
     spark_submit_command = """
     spark-submit \
         --master "${SPARK_MASTER:-spark://spark-master:7077}" \
+        --total-executor-cores 1 \
         --conf spark.jars.ivy=/tmp/.ivy2 \
         --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.3.0,org.postgresql:postgresql:42.5.4 \
         --conf spark.sql.session.timeZone=UTC \
@@ -101,6 +102,7 @@ with DAG(
     run_spark_batch = BashOperator(
         task_id="run_spark_historical_batch",
         bash_command=spark_submit_command,
+        append_env=True,
         env={
             "PATH": os.environ.get("PATH", "/home/airflow/.local/lib/python3.11/site-packages/pyspark/bin:/home/airflow/.local/bin:/usr/local/bin:/usr/bin:/bin"),
             "POSTGRES_DW_PASSWORD": os.environ.get("POSTGRES_DW_PASSWORD", "crypto_secure_password_123"),
