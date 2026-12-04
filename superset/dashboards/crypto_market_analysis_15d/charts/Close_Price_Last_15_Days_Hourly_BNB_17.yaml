@@ -1,0 +1,99 @@
+slice_name: "Close Price \u2013 Last 15 Days (Hourly) (BNB)"
+description: null
+certified_by: null
+certification_details: null
+viz_type: echarts_timeseries_line
+params:
+  datasource: 9__table
+  viz_type: echarts_timeseries_line
+  slice_id: 3
+  x_axis: ts
+  time_grain_sqla: PT1H
+  metrics:
+  - aggregate: AVG
+    column:
+      advanced_data_type: null
+      certification_details: null
+      certified_by: null
+      column_name: close
+      description: null
+      expression: null
+      filterable: true
+      groupby: true
+      id: 68
+      is_certified: false
+      is_dttm: false
+      python_date_format: null
+      type: FLOAT
+      type_generic: 0
+      verbose_name: null
+      warning_markdown: null
+    datasourceWarning: false
+    expressionType: SIMPLE
+    hasCustomLabel: false
+    label: AVG(close)
+    optionName: metric_dn42sudhohg_8vtzbrf5dka
+    sqlExpression: null
+  groupby:
+  - symbol
+  adhoc_filters:
+  - clause: WHERE
+    comparator: No filter
+    datasourceWarning: false
+    expressionType: SIMPLE
+    filterOptionName: filter_yj1lazyesz_qoriknhxl8q
+    isExtra: false
+    isNew: false
+    operator: TEMPORAL_RANGE
+    sqlExpression: null
+    subject: ts
+  - clause: WHERE
+    comparator:
+    - BNBUSDT
+    datasourceWarning: false
+    expressionType: SIMPLE
+    filterOptionName: filter_ta2cfbc3b4b_pzdeo8nwxgc
+    isExtra: false
+    isNew: false
+    operator: IN
+    operatorId: IN
+    sqlExpression: null
+    subject: symbol
+  row_limit: 10000
+  truncate_metric: true
+  show_empty_columns: true
+  comparison_type: values
+  annotation_layers: []
+  forecastPeriods: 10
+  forecastInterval: 0.8
+  x_axis_title_margin: 15
+  y_axis_title: Price (USDT)
+  y_axis_title_margin: 50
+  y_axis_title_position: Left
+  sort_series_type: sum
+  color_scheme: supersetColors
+  seriesType: line
+  zoomable: false
+  show_legend: true
+  legendType: scroll
+  legendOrientation: top
+  x_axis_time_format: smart_date
+  rich_tooltip: true
+  showTooltipTotal: false
+  showTooltipPercentage: false
+  tooltipTimeFormat: smart_date
+  y_axis_format: SMART_NUMBER
+  logAxis: false
+  truncateXAxis: true
+  truncateYAxis: true
+  y_axis_bounds:
+  - null
+  - null
+  extra_form_data: {}
+  dashboards:
+  - 4
+query_context: null
+cache_timeout: null
+uuid: de1a8b2f-50a8-4b89-9511-4b33ecfd7a1e
+version: 1.0.0
+dataset_uuid: abc6c352-2f7a-455f-b8c2-0dbf553cad6c

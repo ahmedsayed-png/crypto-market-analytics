@@ -1,0 +1,16 @@
+database_name: Crypto Data Warehouse
+sqlalchemy_uri: postgresql+psycopg2://crypto_admin:XXXXXXXXXX@postgres-dw:5432/crypto_dw
+cache_timeout: null
+expose_in_sqllab: true
+allow_run_async: false
+allow_ctas: false
+allow_cvas: false
+allow_dml: false
+allow_file_upload: true
+extra:
+  metadata_params: {}
+  engine_params: {}
+  metadata_cache_timeout: {}
+  schemas_allowed_for_file_upload: []
+uuid: f43d5c76-44a6-4185-bac9-f47b8a1c5310
+version: 1.0.0
