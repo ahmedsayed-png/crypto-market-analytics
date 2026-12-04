@@ -1,0 +1,82 @@
+slice_name: Daily Quote Volume - Last 15 Days (first/last day partial)
+description: null
+certified_by: null
+certification_details: null
+viz_type: echarts_timeseries_bar
+params:
+  datasource: 10__table
+  viz_type: echarts_timeseries_bar
+  slice_id: 8
+  x_axis: ts
+  time_grain_sqla: P1D
+  metrics:
+  - aggregate: SUM
+    column:
+      advanced_data_type: null
+      certification_details: null
+      certified_by: null
+      column_name: quote_volume_m
+      description: null
+      expression: null
+      filterable: true
+      groupby: true
+      id: 71
+      is_certified: false
+      is_dttm: false
+      python_date_format: null
+      type: FLOAT
+      type_generic: 0
+      verbose_name: null
+      warning_markdown: null
+    datasourceWarning: false
+    expressionType: SIMPLE
+    hasCustomLabel: false
+    label: SUM(quote_volume_m)
+    optionName: metric_c5tkk6nuj8u_js1kto0bjq
+    sqlExpression: null
+  groupby:
+  - symbol
+  adhoc_filters:
+  - clause: WHERE
+    comparator: No filter
+    expressionType: SIMPLE
+    operator: TEMPORAL_RANGE
+    subject: ts
+  row_limit: 10000
+  truncate_metric: true
+  show_empty_columns: true
+  comparison_type: values
+  annotation_layers: []
+  forecastPeriods: 10
+  forecastInterval: 0.8
+  orientation: vertical
+  x_axis_title_margin: 15
+  y_axis_title: Quote Volume (M USDT)
+  y_axis_title_margin: 50
+  y_axis_title_position: Left
+  sort_series_type: sum
+  color_scheme: supersetColors
+  only_total: true
+  show_legend: true
+  legendType: scroll
+  legendOrientation: top
+  x_axis_time_format: smart_date
+  y_axis_format: SMART_NUMBER
+  logAxis: false
+  truncateXAxis: true
+  truncateYAxis: false
+  y_axis_bounds:
+  - null
+  - null
+  rich_tooltip: true
+  showTooltipTotal: false
+  showTooltipPercentage: false
+  tooltipTimeFormat: smart_date
+  extra_form_data: {}
+  dashboards:
+  - 4
+query_context: null
+cache_timeout: null
+uuid: 2b5c98e5-7271-44ce-b011-fa6e1dd157f5
+version: 1.0.0
+dataset_uuid: bd67e47b-9efc-413e-8ab0-98267205bba5

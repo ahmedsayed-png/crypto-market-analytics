@@ -1,0 +1,70 @@
+table_name: 1-Minute Return Correlation12/03/2026 22:05:04
+main_dttm_col: null
+description: null
+default_endpoint: null
+offset: 0
+cache_timeout: null
+catalog: crypto_dw
+schema: public
+sql: "WITH r AS (\r\n  SELECT \"timestamp\" AS t, symbol,\r\n         close / LAG(close)\
+  \ OVER (PARTITION BY symbol ORDER BY \"timestamp\") - 1 AS ret\r\n  FROM klines_15d\r\
+  \n)\r\nSELECT a.symbol AS sym_x, b.symbol AS sym_y,\r\n       ROUND(CORR(a.ret,\
+  \ b.ret)::numeric, 3) AS correlation\r\nFROM r a JOIN r b ON a.t = b.t\r\nWHERE\
+  \ a.ret IS NOT NULL AND b.ret IS NOT NULL\r\nGROUP BY 1, 2"
+params: null
+template_params: null
+filter_select_enabled: true
+fetch_values_predicate: null
+extra: null
+normalize_columns: false
+always_filter_main_dttm: false
+uuid: 91ba1038-e3cc-49be-8964-3ad54a247600
+metrics:
+- metric_name: count
+  verbose_name: COUNT(*)
+  metric_type: count
+  expression: COUNT(*)
+  description: null
+  d3format: null
+  currency: null
+  extra: null
+  warning_text: null
+columns:
+- column_name: correlation
+  verbose_name: null
+  is_dttm: false
+  is_active: true
+  type: DECIMAL
+  advanced_data_type: null
+  groupby: true
+  filterable: true
+  expression: null
+  description: null
+  python_date_format: null
+  extra: null
+- column_name: sym_x
+  verbose_name: null
+  is_dttm: false
+  is_active: true
+  type: STRING
+  advanced_data_type: null
+  groupby: true
+  filterable: true
+  expression: null
+  description: null
+  python_date_format: null
+  extra: null
+- column_name: sym_y
+  verbose_name: null
+  is_dttm: false
+  is_active: true
+  type: STRING
+  advanced_data_type: null
+  groupby: true
+  filterable: true
+  expression: null
+  description: null
+  python_date_format: null
+  extra: null
+version: 1.0.0
+database_uuid: f43d5c76-44a6-4185-bac9-f47b8a1c5310
