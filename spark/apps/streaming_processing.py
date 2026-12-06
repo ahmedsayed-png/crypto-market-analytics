@@ -52,6 +52,7 @@ def build_spark_session(app_name: str, master: Optional[str] = None) -> SparkSes
         builder
         .config("spark.sql.parquet.compression.codec", "snappy")
         .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.shuffle.partitions", "4")
         .config("spark.sql.streaming.checkpointLocation.checkpointDir", "/tmp/checkpoints")
     )
     return builder.getOrCreate()
@@ -190,107 +191,110 @@ def run_streaming_pipeline(args: argparse.Namespace) -> None:
                 .withColumn("_row_num", F.row_number().over(window_spec))
                 .filter(F.col("_row_num") == 1)
                 .drop("_row_num")
-            )
+            ).cache()
 
-            df_finalized = df_deduped.filter(F.col("is_closed") == True)
-            df_provisional = df_deduped.filter(F.col("is_closed") == False)
+            try:
+                df_finalized = df_deduped.filter(F.col("is_closed") == True)
+                df_provisional = df_deduped.filter(F.col("is_closed") == False)
 
-            finalized_count = df_finalized.count()
-            provisional_count = df_provisional.count()
-            deduped_count = df_deduped.count()
+                finalized_count = df_finalized.count()
+                provisional_count = df_provisional.count()
 
-            # 3. Write Finalized Candles to HDFS Parquet Lake
-            # Output fields matching analytical schema
-            kline_columns = KLINE_PARQUET_COLUMNS
+                # 3. Write Finalized Candles to HDFS Parquet Lake
+                # Output fields matching analytical schema
+                kline_columns = KLINE_PARQUET_COLUMNS
 
-            hdfs_written = 0
-            if finalized_count > 0:
-                (
-                    df_finalized.select(*kline_columns)
-                    .write
-                    .mode("append")
-                    .format("parquet")
-                    .partitionBy("symbol", "kline_date")
-                    .save(hdfs_sink_path)
-                )
-                hdfs_written = finalized_count
-
-            # 4. Optional: Save provisional updates if requested
-            if args.save_provisional and provisional_count > 0:
-                (
-                    df_provisional.select(*kline_columns)
-                    .write
-                    .mode("append")
-                    .format("parquet")
-                    .partitionBy("symbol", "kline_date")
-                    .save(hdfs_provisional_path)
-                )
-
-            # 5. Write to PostgreSQL DW if enabled (ONLY finalized candles)
-            postgres_written = 0
-            if args.enable_postgres and finalized_count > 0:
-                pg_url = f"jdbc:postgresql://{args.postgres_host}:{args.postgres_port}/{args.postgres_db}"
-                pg_table = "fact_klines_min"
-
-                pg_batch = df_finalized.select(
-                    F.col("open_time_dt").alias("open_time"),
-                    "symbol",
-                    "open",
-                    "high",
-                    "low",
-                    "close",
-                    "volume",
-                    F.coalesce(F.col("quote_volume"), F.lit(0.0)).alias("quote_volume"),
-                    F.coalesce(F.col("number_of_trades"), F.lit(0)).alias("number_of_trades"),
-                    F.coalesce(F.col("taker_buy_volume"), F.lit(0.0)).alias("taker_buy_volume"),
-                    F.coalesce(F.col("taker_buy_quote_volume"), F.lit(0.0)).alias("taker_buy_quote_volume"),
-                    "processed_at",
-                )
-
-                try:
-                    # Bounded idempotent anti-join against existing keys in the batch time window
-                    time_bounds = pg_batch.agg(
-                        F.min("open_time").alias("min_t"),
-                        F.max("open_time").alias("max_t"),
-                    ).first()
-                    min_t_str = time_bounds["min_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
-                    max_t_str = time_bounds["max_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
-                    bounded_query = (
-                        f"(SELECT open_time, symbol FROM {pg_table} "
-                        f"WHERE open_time >= TIMESTAMP '{min_t_str}' "
-                        f"AND open_time <= TIMESTAMP '{max_t_str}') AS existing_keys"
+                hdfs_written = 0
+                if finalized_count > 0:
+                    (
+                        df_finalized.select(*kline_columns)
+                        .write
+                        .mode("append")
+                        .format("parquet")
+                        .partitionBy("symbol", "kline_date")
+                        .save(hdfs_sink_path)
                     )
-                    existing_keys_df = (
-                        batch_df.sparkSession.read.format("jdbc")
-                        .option("url", pg_url)
-                        .option("dbtable", bounded_query)
-                        .option("user", args.postgres_user)
-                        .option("password", args.postgres_password)
-                        .option("driver", "org.postgresql.Driver")
-                        .load()
-                    )
-                    df_to_insert = pg_batch.join(existing_keys_df, on=["open_time", "symbol"], how="left_anti")
-                    to_insert_count = df_to_insert.count()
+                    hdfs_written = finalized_count
 
-                    if to_insert_count > 0:
-                        (
-                            df_to_insert.write
-                            .format("jdbc")
+                # 4. Optional: Save provisional updates if requested
+                if args.save_provisional and provisional_count > 0:
+                    (
+                        df_provisional.select(*kline_columns)
+                        .write
+                        .mode("append")
+                        .format("parquet")
+                        .partitionBy("symbol", "kline_date")
+                        .save(hdfs_provisional_path)
+                    )
+
+                # 5. Write to PostgreSQL DW if enabled (ONLY finalized candles)
+                postgres_written = 0
+                if args.enable_postgres and finalized_count > 0:
+                    pg_url = f"jdbc:postgresql://{args.postgres_host}:{args.postgres_port}/{args.postgres_db}"
+                    pg_table = "fact_klines_min"
+
+                    pg_batch = df_finalized.select(
+                        F.col("open_time_dt").alias("open_time"),
+                        "symbol",
+                        "open",
+                        "high",
+                        "low",
+                        "close",
+                        "volume",
+                        F.coalesce(F.col("quote_volume"), F.lit(0.0)).alias("quote_volume"),
+                        F.coalesce(F.col("number_of_trades"), F.lit(0)).alias("number_of_trades"),
+                        F.coalesce(F.col("taker_buy_volume"), F.lit(0.0)).alias("taker_buy_volume"),
+                        F.coalesce(F.col("taker_buy_quote_volume"), F.lit(0.0)).alias("taker_buy_quote_volume"),
+                        "processed_at",
+                    )
+
+                    try:
+                        # Bounded idempotent anti-join against existing keys in the batch time window
+                        time_bounds = pg_batch.agg(
+                            F.min("open_time").alias("min_t"),
+                            F.max("open_time").alias("max_t"),
+                        ).first()
+                        min_t_str = time_bounds["min_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
+                        max_t_str = time_bounds["max_t"].strftime("%Y-%m-%d %H:%M:%S.%f")
+                        bounded_query = (
+                            f"(SELECT open_time, symbol FROM {pg_table} "
+                            f"WHERE open_time >= TIMESTAMP '{min_t_str}' "
+                            f"AND open_time <= TIMESTAMP '{max_t_str}') AS existing_keys"
+                        )
+                        existing_keys_df = (
+                            batch_df.sparkSession.read.format("jdbc")
                             .option("url", pg_url)
-                            .option("dbtable", pg_table)
+                            .option("dbtable", bounded_query)
                             .option("user", args.postgres_user)
                             .option("password", args.postgres_password)
                             .option("driver", "org.postgresql.Driver")
-                            .mode("append")
-                            .save()
+                            .load()
                         )
-                        postgres_written = to_insert_count
-                        logger.info("[Batch #%d] Successfully inserted %d finalized records into PostgreSQL '%s'", batch_id, to_insert_count, pg_table)
-                    else:
-                        logger.info("[Batch #%d] All %d finalized records already exist in PostgreSQL '%s' (idempotent skip)", batch_id, finalized_count, pg_table)
-                except Exception as exc:
-                    logger.error("[Batch #%d] PostgreSQL sink error: %s", batch_id, exc)
-                    raise RuntimeError(f"PostgreSQL streaming sink failure in micro-batch #{batch_id}: {exc}") from exc
+                        df_to_insert = pg_batch.join(existing_keys_df, on=["open_time", "symbol"], how="left_anti")
+                        to_insert_count = df_to_insert.count()
+
+                        if to_insert_count > 0:
+                            (
+                                df_to_insert.write
+                                .format("jdbc")
+                                .option("url", pg_url)
+                                .option("dbtable", pg_table)
+                                .option("user", args.postgres_user)
+                                .option("password", args.postgres_password)
+                                .option("driver", "org.postgresql.Driver")
+                                .mode("append")
+                                .save()
+                            )
+                            postgres_written = to_insert_count
+                            logger.info("[Batch #%d] Successfully inserted %d finalized records into PostgreSQL '%s'", batch_id, to_insert_count, pg_table)
+                        else:
+                            logger.info("[Batch #%d] All %d finalized records already exist in PostgreSQL '%s' (idempotent skip)", batch_id, finalized_count, pg_table)
+                    except Exception as exc:
+                        logger.error("[Batch #%d] PostgreSQL sink error: %s", batch_id, exc)
+                        raise RuntimeError(f"PostgreSQL streaming sink failure in micro-batch #{batch_id}: {exc}") from exc
+
+            finally:
+                df_deduped.unpersist()
 
             duration_s = time.time() - batch_start_time
             logger.info(

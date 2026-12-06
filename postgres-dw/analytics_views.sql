@@ -4,57 +4,76 @@
 -- Additive, idempotent (CREATE OR REPLACE VIEW). Does not modify base tables.
 -- ==============================================================================
 
--- A. Market Overview (Latest price, 1h / 24h change, 24h volume & trades per active symbol)
+-- A. Market Overview (Indexed LATERAL per symbol — sub-second on 10M rows)
 CREATE OR REPLACE VIEW vw_analytics_market_overview AS
 WITH latest_per_symbol AS (
-    SELECT DISTINCT ON (k.symbol)
-        k.symbol,
+    SELECT
+        d.symbol,
         d.base_asset,
         d.quote_asset,
-        k.open_time AS latest_open_time,
-        k.close AS latest_price,
-        k.open AS latest_open,
-        k.high AS latest_high,
-        k.low AS latest_low,
-        k.volume AS latest_volume_1m,
-        k.number_of_trades AS latest_trades_1m
-    FROM fact_klines_min k
-    JOIN dim_symbol d ON k.symbol = d.symbol
-    ORDER BY k.symbol, k.open_time DESC
+        l.open_time AS latest_open_time,
+        l.close AS latest_price,
+        l.open AS latest_open,
+        l.high AS latest_high,
+        l.low AS latest_low,
+        l.volume AS latest_volume_1m,
+        l.number_of_trades AS latest_trades_1m
+    FROM dim_symbol d
+    CROSS JOIN LATERAL (
+        SELECT k.open_time, k.open, k.high, k.low, k.close, k.volume, k.number_of_trades
+        FROM fact_klines_min k
+        WHERE k.symbol = d.symbol
+        ORDER BY k.open_time DESC
+        LIMIT 1
+    ) l
 ),
 stats_24h AS (
     SELECT
-        k.symbol,
-        SUM(k.volume) AS volume_24h,
-        SUM(k.quote_volume) AS quote_volume_24h,
-        SUM(k.number_of_trades) AS trades_24h,
-        MAX(k.high) AS high_24h,
-        MIN(k.low) AS low_24h
-    FROM fact_klines_min k
-    JOIN latest_per_symbol l ON k.symbol = l.symbol
-    WHERE k.open_time > l.latest_open_time - INTERVAL '24 hours'
-      AND k.open_time <= l.latest_open_time
-    GROUP BY k.symbol
+        l.symbol,
+        s.volume_24h,
+        s.quote_volume_24h,
+        s.trades_24h,
+        s.high_24h,
+        s.low_24h
+    FROM latest_per_symbol l
+    CROSS JOIN LATERAL (
+        SELECT
+            SUM(k.volume) AS volume_24h,
+            SUM(k.quote_volume) AS quote_volume_24h,
+            SUM(k.number_of_trades) AS trades_24h,
+            MAX(k.high) AS high_24h,
+            MIN(k.low) AS low_24h
+        FROM fact_klines_min k
+        WHERE k.symbol = l.symbol
+          AND k.open_time > l.latest_open_time - INTERVAL '24 hours'
+          AND k.open_time <= l.latest_open_time
+    ) s
 ),
 price_1h_ago AS (
-    SELECT DISTINCT ON (k.symbol)
-        k.symbol,
-        k.close AS price_1h_ago
-    FROM fact_klines_min k
-    JOIN latest_per_symbol l ON k.symbol = l.symbol
-    WHERE k.open_time <= l.latest_open_time - INTERVAL '1 hour'
-      AND k.open_time >= l.latest_open_time - INTERVAL '2 hours'
-    ORDER BY k.symbol, k.open_time DESC
+    SELECT l.symbol, p1.close AS price_1h_ago
+    FROM latest_per_symbol l
+    CROSS JOIN LATERAL (
+        SELECT k.close
+        FROM fact_klines_min k
+        WHERE k.symbol = l.symbol
+          AND k.open_time <= l.latest_open_time - INTERVAL '1 hour'
+          AND k.open_time >= l.latest_open_time - INTERVAL '2 hours'
+        ORDER BY k.open_time DESC
+        LIMIT 1
+    ) p1
 ),
 price_24h_ago AS (
-    SELECT DISTINCT ON (k.symbol)
-        k.symbol,
-        k.close AS price_24h_ago
-    FROM fact_klines_min k
-    JOIN latest_per_symbol l ON k.symbol = l.symbol
-    WHERE k.open_time <= l.latest_open_time - INTERVAL '24 hours'
-      AND k.open_time >= l.latest_open_time - INTERVAL '25 hours'
-    ORDER BY k.symbol, k.open_time DESC
+    SELECT l.symbol, p24.close AS price_24h_ago
+    FROM latest_per_symbol l
+    CROSS JOIN LATERAL (
+        SELECT k.close
+        FROM fact_klines_min k
+        WHERE k.symbol = l.symbol
+          AND k.open_time <= l.latest_open_time - INTERVAL '24 hours'
+          AND k.open_time >= l.latest_open_time - INTERVAL '25 hours'
+        ORDER BY k.open_time DESC
+        LIMIT 1
+    ) p24
 )
 SELECT
     l.symbol,
@@ -280,3 +299,216 @@ SELECT * FROM (VALUES
     precision_score, recall_score, f1_score, brier_score,
     tp, fp, tn, fn, backtest_net_win_rate, backtest_mean_net_bps, evaluation_scope
 );
+
+-- H. Multi-Interval OHLCV View for Interactive Candlestick & Coin Analysis
+-- Derives 5m, 15m, 1h, 4h, 1d intervals from 1m fact_klines_min using true OHLCV aggregation:
+--   open = first open, high = max high, low = min low, close = last close, volume = sum(volume).
+CREATE OR REPLACE VIEW vw_analytics_ohlcv_intervals AS
+WITH bounds AS (
+    SELECT MAX(open_time) AS max_ts FROM fact_klines_min
+),
+bucketed AS (
+    SELECT
+        '1m'::varchar(4) AS interval_label,
+        0 AS interval_order,
+        date_trunc('minute', k.open_time) AS bucket_time,
+        k.symbol, k.open_time, k.open, k.high, k.low, k.close, k.volume, k.quote_volume, k.number_of_trades
+    FROM fact_klines_min k, bounds b
+    WHERE k.open_time >= b.max_ts - INTERVAL '2 hours'
+    UNION ALL
+    SELECT
+        '5m'::varchar(4) AS interval_label,
+        1 AS interval_order,
+        (TIMESTAMP 'epoch' + (FLOOR(EXTRACT(EPOCH FROM k.open_time) / 300) * 300) * INTERVAL '1 second') AS bucket_time,
+        k.symbol, k.open_time, k.open, k.high, k.low, k.close, k.volume, k.quote_volume, k.number_of_trades
+    FROM fact_klines_min k, bounds b
+    WHERE k.open_time >= b.max_ts - INTERVAL '8 hours'
+    UNION ALL
+    SELECT
+        '15m'::varchar(4) AS interval_label,
+        2 AS interval_order,
+        (TIMESTAMP 'epoch' + (FLOOR(EXTRACT(EPOCH FROM k.open_time) / 900) * 900) * INTERVAL '1 second') AS bucket_time,
+        k.symbol, k.open_time, k.open, k.high, k.low, k.close, k.volume, k.quote_volume, k.number_of_trades
+    FROM fact_klines_min k, bounds b
+    WHERE k.open_time >= b.max_ts - INTERVAL '24 hours'
+    UNION ALL
+    SELECT
+        '1h'::varchar(4) AS interval_label,
+        3 AS interval_order,
+        date_trunc('hour', k.open_time) AS bucket_time,
+        k.symbol, k.open_time, k.open, k.high, k.low, k.close, k.volume, k.quote_volume, k.number_of_trades
+    FROM fact_klines_min k, bounds b
+    WHERE k.open_time >= b.max_ts - INTERVAL '4 days'
+    UNION ALL
+    SELECT
+        '4h'::varchar(4) AS interval_label,
+        4 AS interval_order,
+        (TIMESTAMP 'epoch' + (FLOOR(EXTRACT(EPOCH FROM k.open_time) / 14400) * 14400) * INTERVAL '1 second') AS bucket_time,
+        k.symbol, k.open_time, k.open, k.high, k.low, k.close, k.volume, k.quote_volume, k.number_of_trades
+    FROM fact_klines_min k, bounds b
+    WHERE k.open_time >= b.max_ts - INTERVAL '16 days'
+    UNION ALL
+    SELECT
+        '1d'::varchar(4) AS interval_label,
+        5 AS interval_order,
+        date_trunc('day', k.open_time) AS bucket_time,
+        k.symbol, k.open_time, k.open, k.high, k.low, k.close, k.volume, k.quote_volume, k.number_of_trades
+    FROM fact_klines_min k, bounds b
+    WHERE k.open_time >= b.max_ts - INTERVAL '90 days'
+),
+agg AS (
+    SELECT
+        interval_label,
+        interval_order,
+        bucket_time,
+        symbol,
+        (ARRAY_AGG(open ORDER BY open_time ASC))[1] AS open_price,
+        MAX(high) AS high_price,
+        MIN(low) AS low_price,
+        (ARRAY_AGG(close ORDER BY open_time DESC))[1] AS close_price,
+        SUM(volume) AS total_volume,
+        SUM(quote_volume) AS total_quote_volume,
+        SUM(number_of_trades) AS total_trades,
+        COUNT(*) AS source_1m_bars
+    FROM bucketed
+    GROUP BY interval_label, interval_order, bucket_time, symbol
+),
+scaled AS (
+    SELECT
+        *,
+        MIN(low_price) OVER (PARTITION BY symbol, interval_label) AS win_min_low,
+        MAX(high_price) OVER (PARTITION BY symbol, interval_label) AS win_max_high,
+        MAX(total_volume) OVER (PARTITION BY symbol, interval_label) AS win_max_vol
+    FROM agg
+)
+SELECT
+    interval_label,
+    interval_order,
+    bucket_time,
+    TO_CHAR(bucket_time, 'MM-DD HH24:MI') AS bucket_label,
+    symbol,
+    open_price,
+    high_price,
+    low_price,
+    close_price,
+    total_volume,
+    total_quote_volume,
+    total_trades,
+    source_1m_bars,
+    ROUND(((close_price - open_price) / NULLIF(open_price, 0) * 100)::numeric, 4) AS return_pct,
+    ROUND(((high_price - low_price) / NULLIF(open_price, 0) * 100)::numeric, 4) AS range_volatility_pct,
+    CASE WHEN close_price >= open_price THEN 'BULLISH' ELSE 'BEARISH' END AS candle_direction,
+    CASE WHEN close_price >= open_price THEN '#35C7C0' ELSE '#FF5A5F' END AS candle_color,
+    ROUND((((low_price - win_min_low) / NULLIF(win_max_high - win_min_low, 0)) * 100)::numeric, 2) AS wick_bottom_pct,
+    ROUND((((high_price - low_price) / NULLIF(win_max_high - win_min_low, 0)) * 100)::numeric, 2) AS wick_height_pct,
+    ROUND((((LEAST(open_price, close_price) - win_min_low) / NULLIF(win_max_high - win_min_low, 0)) * 100)::numeric, 2) AS body_bottom_pct,
+    GREATEST(ROUND((((ABS(close_price - open_price)) / NULLIF(win_max_high - win_min_low, 0)) * 100)::numeric, 2), 1.50) AS body_height_pct,
+    ROUND(((total_volume / NULLIF(win_max_vol, 0)) * 100)::numeric, 2) AS vol_height_pct,
+    ROUND(win_min_low::numeric, 4) AS window_min_price,
+    ROUND(win_max_high::numeric, 4) AS window_max_price
+FROM scaled;
+
+-- =============================================================================
+-- 10. Real Volatility & Price-Spike Anomaly Detection (from Hourly OHLCV)
+-- =============================================================================
+CREATE OR REPLACE VIEW vw_analytics_anomalies AS
+WITH latest_ref AS (
+    SELECT MAX(hour_time) AS max_hour FROM vw_analytics_klines_hourly
+),
+flagged AS (
+    SELECT
+        h.hour_time,
+        h.symbol,
+        h.open_price,
+        h.close_price,
+        h.high_price,
+        h.low_price,
+        h.total_quote_volume,
+        h.hourly_return_pct,
+        h.hourly_range_volatility_pct,
+        CASE
+            WHEN h.hourly_range_volatility_pct >= 6.0 OR ABS(h.hourly_return_pct) >= 5.0 THEN 'HIGH'
+            WHEN h.hourly_range_volatility_pct >= 3.0 OR ABS(h.hourly_return_pct) >= 2.5 THEN 'MEDIUM'
+            ELSE 'LOW'
+        END AS severity,
+        CASE
+            WHEN h.hourly_return_pct >= 2.5 THEN 'BULLISH_SPIKE'
+            WHEN h.hourly_return_pct <= -2.5 THEN 'BEARISH_DROP'
+            ELSE 'HIGH_RANGE_VOLATILITY'
+        END AS anomaly_type
+    FROM vw_analytics_klines_hourly h
+    CROSS JOIN latest_ref r
+    WHERE h.hour_time >= r.max_hour - INTERVAL '7 days'
+      AND (h.hourly_range_volatility_pct >= 3.0 OR ABS(h.hourly_return_pct) >= 2.5)
+)
+SELECT
+    hour_time,
+    symbol,
+    anomaly_type,
+    severity,
+    ROUND(open_price::numeric, 6) AS open_price,
+    ROUND(close_price::numeric, 6) AS close_price,
+    ROUND(hourly_return_pct::numeric, 3) AS hourly_return_pct,
+    ROUND(hourly_range_volatility_pct::numeric, 3) AS hourly_range_volatility_pct,
+    ROUND(total_quote_volume::numeric, 2) AS total_quote_volume
+FROM flagged
+ORDER BY hour_time DESC, hourly_range_volatility_pct DESC;
+
+-- =============================================================================
+-- 11. Unified Circular KPI Summary (Single-Row Real-Time Warehouse Metrics)
+-- =============================================================================
+CREATE OR REPLACE VIEW vw_analytics_unified_kpis AS
+WITH mkt AS (
+    SELECT
+        COUNT(*) FILTER (WHERE latest_price IS NOT NULL) AS active_symbols,
+        COUNT(*) AS total_symbols,
+        COALESCE(SUM(quote_volume_24h), 0) AS total_volume_24h_usdt,
+        COALESCE(SUM(trades_24h), 0) AS total_trades_24h,
+        COALESCE(AVG(COALESCE(pct_change_24h, pct_change_1h)), 0) AS avg_price_change_24h_pct,
+        COUNT(*) FILTER (WHERE COALESCE(pct_change_24h, pct_change_1h) > 0) AS bullish_count,
+        COUNT(*) FILTER (WHERE COALESCE(pct_change_24h, pct_change_1h) < 0) AS bearish_count
+    FROM vw_analytics_market_overview
+),
+candles AS (
+    SELECT COALESCE(SUM(minute_bars), 0) AS total_candles
+    FROM vw_analytics_klines_daily
+),
+anom AS (
+    SELECT COUNT(*) AS anomaly_count_7d
+    FROM vw_analytics_anomalies
+),
+metrics AS (
+    SELECT
+        mkt.active_symbols,
+        mkt.total_symbols,
+        ROUND((mkt.active_symbols * 100.0 / NULLIF(mkt.total_symbols, 0))::numeric, 1) AS active_pairs_pct,
+        mkt.total_volume_24h_usdt,
+        CASE
+            WHEN mkt.total_volume_24h_usdt >= 1e9 THEN '$' || ROUND((mkt.total_volume_24h_usdt / 1e9)::numeric, 2)::text || 'B'
+            WHEN mkt.total_volume_24h_usdt >= 1e6 THEN '$' || ROUND((mkt.total_volume_24h_usdt / 1e6)::numeric, 1)::text || 'M'
+            ELSE '$' || ROUND(mkt.total_volume_24h_usdt::numeric, 0)::text
+        END AS total_volume_24h_label,
+        mkt.total_trades_24h,
+        candles.total_candles,
+        CASE
+            WHEN candles.total_candles >= 1e6 THEN ROUND((candles.total_candles / 1e6)::numeric, 2)::text || 'M'
+            WHEN candles.total_candles >= 1e3 THEN ROUND((candles.total_candles / 1e3)::numeric, 1)::text || 'K'
+            ELSE candles.total_candles::text
+        END AS total_candles_label,
+        ROUND(mkt.avg_price_change_24h_pct::numeric, 2) AS avg_price_change_24h_pct,
+        ROUND((mkt.bullish_count * 100.0 / NULLIF(mkt.active_symbols, 0))::numeric, 1) AS bullish_pct,
+        ROUND((mkt.bearish_count * 100.0 / NULLIF(mkt.active_symbols, 0))::numeric, 1) AS bearish_pct,
+        anom.anomaly_count_7d
+    FROM mkt, candles, anom
+)
+SELECT
+    *,
+    -- SVG circle circumference = 2 * pi * 36 = 226.19
+    ROUND((226.19 * (1.0 - LEAST(GREATEST(active_pairs_pct, 0), 100) / 100.0))::numeric, 2) AS ring_active_offset,
+    ROUND((226.19 * (1.0 - LEAST(GREATEST(bullish_pct, 0), 100) / 100.0))::numeric, 2) AS ring_bullish_offset,
+    ROUND((226.19 * (1.0 - LEAST(GREATEST(bearish_pct, 0), 100) / 100.0))::numeric, 2) AS ring_bearish_offset,
+    ROUND((226.19 * (1.0 - LEAST(GREATEST(ABS(avg_price_change_24h_pct) * 5.0, 5), 100) / 100.0))::numeric, 2) AS ring_avg_chg_offset,
+    ROUND((226.19 * (1.0 - LEAST(GREATEST(anomaly_count_7d * 100.0 / 200.0, 8), 100) / 100.0))::numeric, 2) AS ring_anom_offset
+FROM metrics;
+
+
